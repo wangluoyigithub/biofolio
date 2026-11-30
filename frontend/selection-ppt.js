@@ -1906,9 +1906,31 @@ h3 { font-size: 11pt; margin: 10pt 0 6pt; break-after: avoid; }
 }
 
 async function printEditionPdf(edition, items, mode, gradingOpts = null) {
-  const html = (mode === 'student' && gradingOpts?.enabled)
-    ? await buildGradingPrintHtml(edition, items, gradingOpts)
-    : await buildEditionPrintHtml(edition, items, mode);
+  let html;
+  if (mode === 'student' && gradingOpts?.enabled) {
+    const digits = normalizeStudentIdDigits(gradingOpts.studentIdDigits);
+    const paperId = gradingOpts.paperId || await computePaperId(edition);
+    const layout = gradingOpts.layout || await paginateStudentPaper(edition, items, {
+      studentIdDigits: digits,
+      schoolHeader: String(gradingOpts.schoolHeader || '').trim(),
+      safetyRatio: 0.99
+    });
+    html = await buildGradingPrintHtml(edition, items, { ...gradingOpts, paperId, studentIdDigits: digits, layout });
+    if (typeof syncGradingPackSilently === 'function' && typeof buildGradingPack === 'function' && edition?.id) {
+      try {
+        const pack = buildGradingPack(edition, items, {
+          paperId,
+          studentIdDigits: digits,
+          pageCount: layout.pageCount,
+          questionPages: layout.questionPages,
+          answerBox: layout.answerBox
+        });
+        void syncGradingPackSilently(edition.id, pack);
+      } catch {}
+    }
+  } else {
+    html = await buildEditionPrintHtml(edition, items, mode);
+  }
   const frame = document.createElement('iframe');
   frame.setAttribute('aria-hidden', 'true');
   frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;pointer-events:none';

@@ -538,7 +538,7 @@ function extractQuestionYear(q, origin, sources, aliases, paperTags) {
 
 const selectionTools = {
   data(){return {queuePage:1,appliedPhoto:null,photoPreview:'',photoSourceId:'',newStem:'',newAnswer:'',newAnalysis:'',wordChoices:[],wordNumber:0,fileSequence:0,readingSingle:false,newSource:'',newType:'单选题',pageNo:1,pageSize:(()=>{try{const n=Number(localStorage.getItem('biofolio-page-size'));return [10,20,50].includes(n)?n:10}catch{return 10}})(),paperName:'',editions:saved.editions||[],reviewId:'',reviewNumber:0,
-    paperPurpose:'',purposeNames:saved.purposeNames||[],newPurpose:'',newExam:false,examPurposes:saved.examPurposes||['考试试卷','周考试卷'],purposeError:'',purposeFilter:'',formats:[],deletedFormats:saved.deletedFormats||[],gradingFormats:saved.gradingFormats||[],formatAliases:saved.formatAliases||{},studentIdDigits:normalizeStudentIdDigits(saved.studentIdDigits),schoolHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsDigits:normalizeStudentIdDigits(saved.studentIdDigits),gradingSettingsHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsNotice:'',formatRenameId:'',formatRenameText:'',formatMessage:'',formatBusy:false,wordBusy:false,wordNotice:{},draftImgTiers:{},stampTargetEdition:null,sealDialogEdition:null,sealDragging:false,sealBlockError:'',sealNotice:'',editionEditTarget:null,editionEditName:'',editionEditPurpose:'',basketDocked:false,fixes:saved.fixes||{},editField:'',editValue:'',helper:'',scoreInput:'',scoreSources:[],scoreMessage:'',scoreNotice:'',scorePreview:[],scoreGaps:[],scoreAutoMaxCols:[],scoreMaxDraft:{},scoreMaxTouched:{},scoreThreshold:40,scoreMarks:[],scoreTab:false}},
+    paperPurpose:'',purposeNames:saved.purposeNames||[],newPurpose:'',newExam:false,examPurposes:saved.examPurposes||['考试试卷','周考试卷'],purposeError:'',purposeFilter:'',formats:[],deletedFormats:saved.deletedFormats||[],gradingFormats:saved.gradingFormats||[],formatAliases:saved.formatAliases||{},studentIdDigits:normalizeStudentIdDigits(saved.studentIdDigits),schoolHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsDigits:normalizeStudentIdDigits(saved.studentIdDigits),gradingSettingsHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsNotice:'',formatRenameId:'',formatRenameText:'',formatMessage:'',formatBusy:false,wordBusy:false,wordNotice:{},gradingPackSyncBusy:false,remoteGradingStats:null,remoteGradingStatsLoading:false,remoteGradingStatsError:'',remoteGradingReqToken:0,draftImgTiers:{},stampTargetEdition:null,sealDialogEdition:null,sealDragging:false,sealBlockError:'',sealNotice:'',editionEditTarget:null,editionEditName:'',editionEditPurpose:'',basketDocked:false,fixes:saved.fixes||{},editField:'',editValue:'',helper:'',scoreInput:'',scoreSources:[],scoreMessage:'',scoreNotice:'',scorePreview:[],scoreGaps:[],scoreAutoMaxCols:[],scoreMaxDraft:{},scoreMaxTouched:{},scoreThreshold:40,scoreMarks:[],scoreTab:false}},
   computed:{
     usedQuestionIds(){return new Set(this.liveEditions.flatMap(e=>e.ids||[]))},
     questionYears(){
@@ -573,9 +573,27 @@ const selectionTools = {
     filterPurposes(){return this.liveEditions.some(e=>!e.purpose)?[...new Set([...this.purposes,'未分类'])]:this.purposes},
     filteredEditions(){return this.liveEditions.filter(e=>!this.purposeFilter||(e.purpose||'未分类')===this.purposeFilter)},
     review(){return this.editions.find(p=>p.id===this.reviewId)},
+    remoteGradingRows(){
+      const review=this.review,remote=this.remoteGradingStats;
+      if(!review||!remote||remote.editionId!==review.id||!remote.batchCount||!Array.isArray(remote.stats)||!remote.stats.length)return [];
+      return remote.stats.map(r=>{
+        const id=review.ids[r.n-1]||'';
+        const q=id?this.editionQuestion(id,review):null;
+        const rule=id?review.grading?.items?.[id]:null;
+        const kind=rule?rule.kind:(q?basketSection(q):null);
+        const typeName=kind!=null?(['判断题','单选题','多选题','非选择题'][kind]||''):'';
+        const rate=r.lossRate!=null?r.lossRate:(r.total>0?r.missed/r.total:null);
+        const mean=r.mean!=null?r.mean:(r.lossRate!=null&&r.max?Math.max(0,(1-r.lossRate)*r.max):null);
+        return {...r,id,kind,typeName,rate,mean};
+      }).sort((a,b)=>(b.rate??-1)-(a.rate??-1)||b.missed-a.missed||a.n-b.n);
+    },
+    remoteGradingMatchCount(){
+      const t=Math.max(0,Math.min(100,Number(this.scoreThreshold)||0));
+      return this.remoteGradingRows.filter(r=>r.rate!==null&&r.missed>0&&r.rate*100+1e-9>=t).length;
+    },
     filterKey(){return JSON.stringify([this.page,this.mode,this.bookIndex,this.search,this.node,this.type,this.order,this.source,this.yearFilter,this.usageFilter,this.flags])}
   },
-  watch:{photo(file){this.appliedPhoto=null;if(this.photoPreview)URL.revokeObjectURL(this.photoPreview);this.photoPreview=file?URL.createObjectURL(file):''},queuePages(n){this.queuePage=Math.min(n,this.queuePage)},filterKey(){this.pageNo=1},pageCount(n){this.pageNo=Math.min(n,this.pageNo)},reviewId(){this.resetScores();this.scoreTab=false},studentIdDigits(v){this.gradingSettingsDigits=normalizeStudentIdDigits(v)},schoolHeader(v){this.gradingSettingsHeader=typeof v==='string'?v:''}},
+  watch:{photo(file){this.appliedPhoto=null;if(this.photoPreview)URL.revokeObjectURL(this.photoPreview);this.photoPreview=file?URL.createObjectURL(file):''},queuePages(n){this.queuePage=Math.min(n,this.queuePage)},filterKey(){this.pageNo=1},pageCount(n){this.pageNo=Math.min(n,this.pageNo)},reviewId(){this.resetScores();this.scoreTab=false;this.remoteGradingStats=null;this.remoteGradingStatsError='';if(libraryServer && this.review)void this.loadRemoteGradingStats(this.review)},studentIdDigits(v){this.gradingSettingsDigits=normalizeStudentIdDigits(v)},schoolHeader(v){this.gradingSettingsHeader=typeof v==='string'?v:''}},
   methods:{
     hasQuestionImage(q){return Boolean(q && (q.fig || /<img\b/i.test(q.contentHtml||'')))},
     getQuestionImgTier(q,edition=null){
@@ -1071,6 +1089,9 @@ const selectionTools = {
         pdfLink.click();setTimeout(()=>URL.revokeObjectURL(pdfUrl),30000);
 
         if(result.pack){
+          if(typeof syncGradingPackSilently==='function'){
+            void syncGradingPackSilently(edition.id,result.pack);
+          }
           const jsonBlob=new Blob([JSON.stringify(result.pack,null,2)],{type:'application/json;charset=utf-8'});
           const jsonUrl=URL.createObjectURL(jsonBlob),jsonLink=document.createElement('a');
           jsonLink.href=jsonUrl;jsonLink.download='批改包-'+safeName+'-'+paperId+'.json';
@@ -1111,6 +1132,9 @@ const selectionTools = {
           questionPages:layout.questionPages,
           answerBox:layout.answerBox
         });
+        if(typeof syncGradingPackSilently==='function'){
+          void syncGradingPackSilently(edition.id,pack);
+        }
         const safeName=(edition.name||'生物试卷').replace(/[\\/:*?"<>|]/g,'_');
         const blob=new Blob([JSON.stringify(pack,null,2)],{type:'application/json;charset=utf-8'});
         const url=URL.createObjectURL(blob),link=document.createElement('a');
@@ -1121,6 +1145,106 @@ const selectionTools = {
           ? '已导出批改包（'+paperId+'，共 '+(layout.pageCount||'?')+' 页；请用 300 DPI 扫描）'
           : '已按默认分值导出批改包（'+paperId+'，请用 300 DPI 扫描）；如需逐空细则请先在阅读页设置评分细则');
       }catch(error){this.wordNotice={id:edition.id,text:error.message}}finally{this.wordBusy=false}
+    },
+    async syncReviewGradingPack(edition){
+      if(!libraryServer||!edition||this.wordBusy||this.gradingPackSyncBusy)return;
+      this.gradingPackSyncBusy=true;
+      this.wordNotice={id:edition.id,text:'正在计算并同步批改包至服务端…'};
+      try{
+        await this.ensureQuestions();
+        const items=this.collectEditionExportItems(edition,false);
+        const paperId=await computePaperId(edition);
+        let effectiveHeader=this.schoolHeader||'';
+        if(edition.formatId && edition.formatId!==BUILTIN_GRADING_FORMAT_ID && isGradingFormatId(edition.formatId,this.gradingFormats)){
+          const tpl=await accessRecords('readonly',store=>store.get(edition.formatId));
+          if(tpl?.file){const extracted=await extractTemplateHeaderText(tpl.file);if(extracted)effectiveHeader=extracted}
+        }
+        const layout=await paginateStudentPaper(edition,items,{studentIdDigits:this.studentIdDigits,schoolHeader:effectiveHeader,safetyRatio:0.99});
+        const pack=buildGradingPack(edition,items,{
+          paperId,
+          studentIdDigits:this.studentIdDigits,
+          pageCount:layout.pageCount,
+          questionPages:layout.questionPages,
+          answerBox:layout.answerBox
+        });
+        await uploadGradingPackToServer(edition.id,pack);
+        this.wordNotice={id:edition.id,text:'已同步批改包（卷号 '+paperId+'，共 '+(layout.pageCount||'?')+' 页），阅卷系统可直接免传文件拉取。'};
+        this.notify('已同步批改包（卷号 '+paperId+'）');
+        if(this.review?.id===edition.id)void this.loadRemoteGradingStats(edition);
+      }catch(error){
+        const msg='同步批改包失败：'+(error?.message||error);
+        this.wordNotice={id:edition.id,text:msg};
+        this.notify(msg);
+      }finally{this.gradingPackSyncBusy=false}
+    },
+    async loadRemoteGradingStats(edition){
+      if(!libraryServer||!edition||typeof fetchGradingStatsFromServer!=='function')return;
+      const token=++this.remoteGradingReqToken;
+      this.remoteGradingStatsLoading=true;
+      this.remoteGradingStatsError='';
+      try{
+        const paperId=await computePaperId(edition);
+        const data=await fetchGradingStatsFromServer(paperId);
+        if(token!==this.remoteGradingReqToken || this.review?.id!==edition.id)return;
+        this.remoteGradingStats=data?{
+          editionId:edition.id,
+          paperId:data.paperId||paperId,
+          batchCount:Number(data.batchCount)||0,
+          batches:Array.isArray(data.batches)?data.batches:[],
+          stats:Array.isArray(data.stats)?data.stats:[]
+        }:null;
+      }catch(error){
+        if(token!==this.remoteGradingReqToken || this.review?.id!==edition.id)return;
+        this.remoteGradingStats=null;
+        this.remoteGradingStatsError=error?.message||'';
+      }finally{
+        if(token===this.remoteGradingReqToken)this.remoteGradingStatsLoading=false;
+      }
+    },
+    reviewQuestionStats(n){
+      const review=this.review;
+      if(!review)return [];
+      const remote=this.remoteGradingStats;
+      if(remote && remote.editionId===review.id && remote.batchCount>0 && Array.isArray(remote.stats)){
+        const hit=remote.stats.find(r=>r.n===n);
+        if(hit)return [{...hit,source:'remote'}];
+      }
+      return (review.stats||[]).filter(r=>r.n===n);
+    },
+    markRemoteGradingWrong(){
+      const review=this.review,remote=this.remoteGradingStats;
+      if(!review||!remote||remote.editionId!==review.id||!remote.stats?.length)return;
+      const t=Math.max(0,Math.min(100,Number(this.scoreThreshold)||0));
+      const matched=remote.stats.filter(r=>{
+        const rate=r.lossRate!=null?r.lossRate:(r.total>0?r.missed/r.total:null);
+        return rate!==null&&r.missed>0&&rate*100+1e-9>=t;
+      });
+      if(!matched.length){this.notify('当前阈值（≥ '+t+'%）下没有需要标记的题目');return}
+      const oldMarked=review.marked||[],oldWrong=this.wrong||[];
+      const markSet=new Set(oldMarked),wrongSet=new Set(oldWrong);
+      let newlyMarked=0,newlyWrong=0,skippedShared=0;
+      for(const r of matched){
+        const id=review.ids[r.n-1];
+        if(!id)continue;
+        if(!markSet.has(id)){markSet.add(id);newlyMarked++}
+        if(!wrongSet.has(id)){
+          if(this.canManage(id)){wrongSet.add(id);newlyWrong++}
+          else skippedShared++;
+        }
+      }
+      if(!newlyMarked && !newlyWrong){
+        let msg='失分率 ≥ '+t+'% 的 '+matched.length+' 道题均已标记';
+        if(skippedShared)msg+='（其中 '+skippedShared+' 道非本人收录题仅标本卷易错）';
+        this.notify(msg);
+        return;
+      }
+      review.marked=[...markSet];
+      this.wrong=[...wrongSet];
+      if(!this.persist(()=>{review.marked=oldMarked;this.wrong=oldWrong}))return;
+      let msg='已按阅卷回流（失分率 ≥ '+t+'%）标出 '+matched.length+' 道本卷易错题';
+      if(newlyWrong)msg+='（'+newlyWrong+' 道新加入全库易错）';
+      if(skippedShared)msg+='；另有 '+skippedShared+' 道非本人收录题仅标本卷易错';
+      this.notify(msg);
     },
     markReview(id){
       const review=this.review,marked=review.marked,wrong=this.wrong,was=marked.includes(id);

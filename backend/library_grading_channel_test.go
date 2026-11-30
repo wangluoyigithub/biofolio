@@ -1,0 +1,646 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func setupGradingChannelTestApp(t *testing.T, withAccount bool) (*libraryPage, http.Handler, *libraryAccount) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := openLibraryDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if err := prepareLibrary(db); err != nil {
+		t.Fatal(err)
+	}
+	var acc *libraryAccount
+	if withAccount {
+		acc, err = openLibraryAccount(dir, "admin-pass-123")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.updateWithID("", "teacherA", "teacherA-pass-1", "M-A"); err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.updateWithID("", "teacherB", "teacherB-pass-1", "M-B"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := &libraryPage{
+		db:         db,
+		account:    acc,
+		dir:        dir,
+		page:       []byte(`<!doctype html><html><head><title>test</title></head><body>ok</body></html>`),
+		dirty:      make(chan struct{}, 1),
+		recordsOut: map[string]recordsReply{},
+	}
+	h := libraryLoginWithIDLookup(acc, l.reservedMemberID, http.HandlerFunc(l.serve))
+	return l, h, acc
+}
+
+func loginTestCookie(t *testing.T, h http.Handler, user, pass string) *http.Cookie {
+	t.Helper()
+	form := url.Values{"username": {user}, "password": {pass}}
+	req := httptest.NewRequest(http.MethodPost, "/biology/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("login(%s) failed: status=%d body=%s", user, rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("login(%s) returned no cookie", user)
+	}
+	return cookies[0]
+}
+
+func assertSecurityHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	want := map[string]string{
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
+		"X-Frame-Options":        "DENY",
+		"Referrer-Policy":        "same-origin",
+	}
+	for k, v := range want {
+		if got := h.Get(k); got != v {
+			t.Fatalf("header %s = %q, want %q", k, got, v)
+		}
+	}
+}
+
+func sampleGradingPackJSON(paperID string, extraNote string) string {
+	return `{"schemaVersion":"2.1","examId":"` + paperID + `","pageCount":4,"paper":{"paper_id":"` + paperID + `","title":"高一生物周测","page_count":4,"student_id_digits":4},"objectiveAnswerGrid":{"anchorToken":"BFGRID0","page":1,"columnsPerRow":10},"questions":[{"no":1,"type":"single","score":2,"answer":"A"},{"no":2,"type":"blank","score":2,"blanks":[{"index":1,"score":2,"accepted":["叶绿体","叶绿体基质"],"rule_text":"` + extraNote + `"}]}]}`
+}
+
+func TestGradingChannelDisabledWithoutToken(t *testing.T) {
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", "   ")
+
+	_, hWithAcc, _ := setupGradingChannelTestApp(t, true)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/biology/api/v1/grading-packs/5E189D8EE1"},
+		{http.MethodPost, "/biology/api/v1/grading-stats/5E189D8EE1"},
+		{http.MethodGet, "/biology/api/v1/unknown"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer anything")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		hWithAcc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("account mode %s %s: status=%d want 503 body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("invalid json response: %v", err)
+		}
+		if resp["error"] != "integration_disabled" || resp["message"] != "外部批改通道未启用" {
+			t.Fatalf("unexpected 503 payload: %v", resp)
+		}
+	}
+
+	_, hNoAcc, _ := setupGradingChannelTestApp(t, false)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/grading-packs/5E189D8EE1"},
+		{http.MethodPost, "/api/v1/grading-stats/5E189D8EE1"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		hNoAcc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("local mode %s %s: status=%d want 503 body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+	}
+}
+
+func TestGradingChannelBearerAuthAndWhitelistIsolation(t *testing.T) {
+	const token = "bio-secret-token-9f8a7b"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	_, h, _ := setupGradingChannelTestApp(t, true)
+
+	// Missing, wrong scheme, or wrong Bearer token must return 401 JSON.
+	badAuths := []string{"", "Basic dGVzdDp0ZXN0", "Bearer ", "Bearer wrong-token", "Token " + token, token}
+	for _, auth := range badAuths {
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/biology/api/v1/grading-packs/5E189D8EE1"},
+			{http.MethodPost, "/biology/api/v1/grading-stats/5E189D8EE1"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"batch_id":"b1","stats":[{"n":1,"total":1,"missed":0}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("auth=%q %s %s: status=%d want 401", auth, tc.method, tc.path, rec.Code)
+			}
+			assertSecurityHeaders(t, rec.Header())
+			var resp map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp["error"] != "unauthorized" {
+				t.Fatalf("auth=%q expected unauthorized json, got %s", auth, rec.Body.String())
+			}
+		}
+	}
+
+	// Strict whitelist isolation: even with the VALID Bearer token, EVERY non-whitelisted route must return 401.
+	forbiddenWithBearer := []struct{ method, path string }{
+		{http.MethodGet, "/biology/library/backup"},
+		{http.MethodGet, "/biology/library/records"},
+		{http.MethodGet, "/biology/library/offline"},
+		{http.MethodPost, "/biology/library/state"},
+		{http.MethodPost, "/biology/library/personal"},
+		{http.MethodPost, "/biology/library/ai"},
+		{http.MethodGet, "/biology/account"},
+		{http.MethodPost, "/biology/members"},
+		{http.MethodPost, "/biology/member"},
+		{http.MethodGet, "/biology/library/grading-stats?paperId=5E189D8EE1"},
+		{http.MethodPost, "/biology/library/grading-pack"},
+		{http.MethodGet, "/biology/api/v1/other"},
+		{http.MethodPost, "/biology/api/v1/grading-packs/5E189D8EE1"},
+		{http.MethodGet, "/biology/api/v1/grading-stats/5E189D8EE1"},
+		{http.MethodGet, "/biology/api/v1/grading-packs/../../library/backup"},
+		{http.MethodGet, "/api/v1/grading-packs/5E189D8EE1"},
+	}
+	for _, tc := range forbiddenWithBearer {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Biology-Library", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("whitelist breach: %s %s with valid Bearer returned %d (want 401), body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		assertSecurityHeaders(t, rec.Header())
+	}
+
+	// Also verify local no-account mode enforces Bearer auth on /api/v1/*.
+	_, hNoAcc, _ := setupGradingChannelTestApp(t, false)
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "/api/v1/grading-packs/5E189D8EE1", nil)
+	recNoAuth := httptest.NewRecorder()
+	hNoAcc.ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("local mode without token: status=%d want 401", recNoAuth.Code)
+	}
+	assertSecurityHeaders(t, recNoAuth.Header())
+}
+
+func TestGradingPackSyncAndMachinePull(t *testing.T) {
+	const token = "bio-sync-token-12345"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	_, h, _ := setupGradingChannelTestApp(t, true)
+
+	adminCookie := loginTestCookie(t, h, "teacher", "admin-pass-123")
+	cookieA := loginTestCookie(t, h, "teacherA", "teacherA-pass-1")
+	cookieB := loginTestCookie(t, h, "teacherB", "teacherB-pass-1")
+
+	webPost := func(c *http.Cookie, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/biology/library/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Biology-Library", "1")
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	machineGet := func(paperID string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/biology/api/v1/grading-packs/"+paperID, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Seed personal editions for teacherA, teacherB, and admin.
+	if rec := webPost(cookieA, "personal", `{"bag":[],"editions":[{"id":"ed-a","name":"A卷","ids":["q1","q2"]}]}`); rec.Code != 204 {
+		t.Fatalf("seed teacherA personal failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := webPost(cookieB, "personal", `{"bag":[],"editions":[{"id":"ed-b","name":"B卷","ids":["q1"]}]}`); rec.Code != 204 {
+		t.Fatalf("seed teacherB personal failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := webPost(adminCookie, "personal", `{"bag":[],"editions":[{"id":"ed-admin","name":"管卷","ids":["q1"]}]}`); rec.Code != 204 {
+		t.Fatalf("seed admin personal failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Unsynced paper returns 404 + grading_pack_not_synced.
+	rec404 := machineGet("5E189D8EE1")
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("unsynced pack: status=%d want 404 body=%s", rec404.Code, rec404.Body.String())
+	}
+	assertSecurityHeaders(t, rec404.Header())
+	var miss map[string]string
+	if err := json.Unmarshal(rec404.Body.Bytes(), &miss); err != nil {
+		t.Fatal(err)
+	}
+	if miss["error"] != "grading_pack_not_synced" || miss["paper_id"] != "5E189D8EE1" || !strings.Contains(miss["message"], "同步批改包") {
+		t.Fatalf("unexpected 404 payload: %v", miss)
+	}
+
+	// 2. Invalid paper_id on machine GET returns 400 JSON.
+	for _, badID := range []string{"5e189d8ee1", "12345", "ZZZZZZZZZZ", "5E189D8EE10"} {
+		rec := machineGet(badID)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad paper_id %q: status=%d want 400", badID, rec.Code)
+		}
+	}
+
+	// 3. Invalid payloads on web POST /library/grading-pack.
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"","pack":`+sampleGradingPackJSON("5E189D8EE1", "r1")+`}`); rec.Code != 400 {
+		t.Fatalf("empty editionId should be 400, got %d", rec.Code)
+	}
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":{"schemaVersion":"2.0","paper":{"paper_id":"5E189D8EE1"},"questions":[{"no":1}]}}`); rec.Code != 400 {
+		t.Fatalf("wrong schemaVersion should be 400, got %d", rec.Code)
+	}
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":{"schemaVersion":"2.1","paper":{"paper_id":"5e189d8ee1"},"questions":[{"no":1}]}}`); rec.Code != 400 {
+		t.Fatalf("lowercase paper_id should be 400, got %d", rec.Code)
+	}
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":{"schemaVersion":"2.1","paper":{"paper_id":"5E189D8EE1"},"questions":[]}}`); rec.Code != 400 {
+		t.Fatalf("empty questions should be 400, got %d", rec.Code)
+	}
+
+	// 4. Cross-teacher edition forgery (teacherB using teacherA's editionId) -> 403.
+	if rec := webPost(cookieB, "grading-pack", `{"editionId":"ed-a","pack":`+sampleGradingPackJSON("5E189D8EE1", "forged")+`}`); rec.Code != 403 {
+		t.Fatalf("cross-teacher editionId should be 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Teacher A syncs valid v2.1 pack -> 200.
+	packV1 := sampleGradingPackJSON("5E189D8EE1", "答出叶绿体得2分")
+	recSync := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+packV1+`}`)
+	if recSync.Code != http.StatusOK {
+		t.Fatalf("valid sync failed: %d %s", recSync.Code, recSync.Body.String())
+	}
+	var syncResp map[string]any
+	if err := json.Unmarshal(recSync.Body.Bytes(), &syncResp); err != nil || syncResp["ok"] != true || syncResp["paperId"] != "5E189D8EE1" || syncResp["updatedAt"] == "" {
+		t.Fatalf("unexpected sync response: %s", recSync.Body.String())
+	}
+
+	// 6. Machine GET returns exact raw JSON verbatim!
+	recPull := machineGet("5E189D8EE1")
+	if recPull.Code != http.StatusOK {
+		t.Fatalf("machine pull failed: %d %s", recPull.Code, recPull.Body.String())
+	}
+	assertSecurityHeaders(t, recPull.Header())
+	if ct := recPull.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("unexpected content-type: %q", ct)
+	}
+	if recPull.Body.String() != packV1 {
+		t.Fatalf("pulled JSON differs from original:\ngot:  %s\nwant: %s", recPull.Body.String(), packV1)
+	}
+
+	// 7. Teacher B with their OWN editionId trying to overwrite Teacher A's paper_id -> 403!
+	if rec := webPost(cookieB, "grading-pack", `{"editionId":"ed-b","pack":`+sampleGradingPackJSON("5E189D8EE1", "hijack")+`}`); rec.Code != 403 {
+		t.Fatalf("cross-teacher paper_id hijack should be 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Teacher A updates their own pack idempotently -> 200 and updated JSON returned.
+	packV2 := sampleGradingPackJSON("5E189D8EE1", "更新细则：叶绿体或叶绿体基质均得2分")
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+packV2+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("idempotent update failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := machineGet("5E189D8EE1"); rec.Code != 200 || rec.Body.String() != packV2 {
+		t.Fatalf("updated pack not returned verbatim: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Admin owning ed-admin can overwrite even an existing paper_id (admin privilege).
+	packAdmin := sampleGradingPackJSON("5E189D8EE1", "管理员修订")
+	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","pack":`+packAdmin+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("admin overwrite should succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
+	const token = "bio-stats-token-xyz"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	_, h, _ := setupGradingChannelTestApp(t, true)
+	adminCookie := loginTestCookie(t, h, "teacher", "admin-pass-123")
+
+	push := func(paperID, ct, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/biology/api/v1/grading-stats/"+paperID, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Reject bad paper_id and bad Content-Type.
+	if rec := push("bad-id", "application/json", `{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2}]}`); rec.Code != 400 {
+		t.Fatalf("bad paper_id: got %d want 400", rec.Code)
+	}
+	if rec := push("5E189D8EE1", "text/plain", `{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2}]}`); rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("bad content-type: got %d want 415", rec.Code)
+	}
+
+	// Reject unknown fields & student PII fields strictly with 400!
+	piiPayloads := []string{
+		`{"batch_id":"b1","students":[{"id":"1001","name":"张三"}],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","student_id":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","student_name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","学号":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","姓名":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","answers":{"1":"A"},"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","details":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","records":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"student_name":"张三"}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"unknown_field":1}]}`,
+	}
+	for i, payload := range piiPayloads {
+		if rec := push("5E189D8EE1", "application/json", payload); rec.Code != http.StatusBadRequest {
+			t.Fatalf("PII/unknown payload #%d accepted with %d: %s", i, rec.Code, payload)
+		}
+	}
+
+	// Reject malformed / invalid field values & trailing JSON tokens.
+	invalidPayloads := []string{
+		`{"batch_id":"","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"bad\nctrl","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"` + strings.Repeat("a", 129) + `","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","pushed_at":"not-a-time","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","stats":[]}`,
+		`{"batch_id":"b1","stats":[{"n":0,"total":10,"missed":2}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2},{"n":1,"total":10,"missed":3}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"missed":2}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":11}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":-1}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"lossRate":1.2}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"lossRate":-0.1}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"max":-1}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"max":4,"mean":4.5}]}`,
+		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2}]}{"extra":1}`,
+	}
+	for i, payload := range invalidPayloads {
+		if rec := push("5E189D8EE1", "application/json", payload); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid payload #%d got %d want 400: %s", i, rec.Code, payload)
+		}
+	}
+
+	// Batch 1 (class-1, 40 students):
+	// Q1: max=2, mean=1.5 -> score=60 / 80
+	// Q2: max=6, mean=4.5 -> score=180 / 240
+	// Q3: no max/mean, missed=8 / 40
+	batch1 := `{
+		"batch_id": "class-1",
+		"pushed_at": "2026-11-30T10:00:00+08:00",
+		"stats": [
+			{"n": 1, "total": 40, "missed": 10, "max": 2, "mean": 1.5, "lossRate": 0.25},
+			{"n": 2, "total": 40, "missed": 25, "max": 6, "mean": 4.5, "lossRate": 0.25},
+			{"n": 3, "total": 40, "missed": 8}
+		]
+	}`
+	rec1 := push("5E189D8EE1", "application/json; charset=utf-8", batch1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("batch1 push failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+	assertSecurityHeaders(t, rec1.Header())
+
+	// Batch 2 (class-2, 60 students):
+	// Q1: max=2, lossRate=0.5 (no mean given -> restored mean=1.0 -> score=60 / 120)
+	// Q2: max=6, mean=3.0 -> score=180 / 360
+	// Q3: no max/mean, missed=22 / 60
+	batch2 := `{
+		"batch_id": "class-2",
+		"stats": [
+			{"n": 1, "total": 60, "missed": 30, "max": 2, "lossRate": 0.5},
+			{"n": 2, "total": 60, "missed": 45, "max": 6, "mean": 3.0},
+			{"n": 3, "total": 60, "missed": 22}
+		]
+	}`
+	rec2 := push("5E189D8EE1", "application/json", batch2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("batch2 push failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var pushResp machineGradingStatsResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &pushResp); err != nil {
+		t.Fatal(err)
+	}
+	if !pushResp.OK || pushResp.PaperID != "5E189D8EE1" || pushResp.BatchID != "class-2" || pushResp.BatchCount != 2 {
+		t.Fatalf("unexpected push response header: %+v", pushResp)
+	}
+	if len(pushResp.Stats) != 3 {
+		t.Fatalf("want 3 aggregated questions, got %d", len(pushResp.Stats))
+	}
+	// Q1: total=100, missed=40, score=120/200 -> mean=1.2, lossRate=0.4
+	q1 := pushResp.Stats[0]
+	if q1.N != 1 || q1.Total != 100 || q1.Missed != 40 || q1.Mean == nil || math.Abs(*q1.Mean-1.2) > 1e-6 || q1.LossRate == nil || math.Abs(*q1.LossRate-0.4) > 1e-6 {
+		t.Fatalf("unexpected Q1 aggregate: %+v", q1)
+	}
+	// Q2: total=100, missed=70, score=360/600 -> mean=3.6, lossRate=0.4
+	q2 := pushResp.Stats[1]
+	if q2.N != 2 || q2.Total != 100 || q2.Missed != 70 || q2.Mean == nil || math.Abs(*q2.Mean-3.6) > 1e-6 || q2.LossRate == nil || math.Abs(*q2.LossRate-0.4) > 1e-6 {
+		t.Fatalf("unexpected Q2 aggregate: %+v", q2)
+	}
+	// Q3: total=100, missed=30, no max -> mean=nil, lossRate=0.3
+	q3 := pushResp.Stats[2]
+	if q3.N != 3 || q3.Total != 100 || q3.Missed != 30 || q3.Mean != nil || q3.LossRate == nil || math.Abs(*q3.LossRate-0.3) > 1e-6 {
+		t.Fatalf("unexpected Q3 aggregate: %+v", q3)
+	}
+
+	// Idempotent re-push of class-1 with different numbers (30 students, Q2 mean=4.0 -> score=120/180):
+	// Combined with class-2 (60 students, Q2 mean=3.0 -> score=180/360):
+	// total=90, totalScore=300, totalMax=540 -> mean=300/90=3.3333, lossRate=1-300/540=0.4444.
+	batch1Retry := `{
+		"batch_id": "class-1",
+		"pushed_at": "2026-11-30T11:00:00+08:00",
+		"stats": [
+			{"n": 1, "total": 30, "missed": 6, "max": 2, "mean": 1.6},
+			{"n": 2, "total": 30, "missed": 15, "max": 6, "mean": 4.0},
+			{"n": 3, "total": 30, "missed": 9}
+		]
+	}`
+	recRetry := push("5E189D8EE1", "application/json", batch1Retry)
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("batch1 retry failed: %d %s", recRetry.Code, recRetry.Body.String())
+	}
+	var retryResp machineGradingStatsResponse
+	if err := json.Unmarshal(recRetry.Body.Bytes(), &retryResp); err != nil {
+		t.Fatal(err)
+	}
+	if retryResp.BatchCount != 2 {
+		t.Fatalf("idempotent retry should keep batch_count=2, got %d", retryResp.BatchCount)
+	}
+	q2Retry := retryResp.Stats[1]
+	if q2Retry.Total != 90 || q2Retry.Missed != 60 || q2Retry.Mean == nil || math.Abs(*q2Retry.Mean-3.3333) > 1e-6 || q2Retry.LossRate == nil || math.Abs(*q2Retry.LossRate-0.4444) > 1e-6 {
+		t.Fatalf("unexpected Q2 retry aggregate: %+v", q2Retry)
+	}
+
+	// Verify admin web GET /biology/library/grading-stats returns the same aggregated result.
+	reqWeb := httptest.NewRequest(http.MethodGet, "/biology/library/grading-stats?paperId=5E189D8EE1", nil)
+	reqWeb.AddCookie(adminCookie)
+	recWeb := httptest.NewRecorder()
+	h.ServeHTTP(recWeb, reqWeb)
+	if recWeb.Code != http.StatusOK {
+		t.Fatalf("web GET grading-stats failed: %d %s", recWeb.Code, recWeb.Body.String())
+	}
+	var webResp gradingStatsWebResponse
+	if err := json.Unmarshal(recWeb.Body.Bytes(), &webResp); err != nil {
+		t.Fatal(err)
+	}
+	if webResp.PaperID != "5E189D8EE1" || webResp.BatchCount != 2 || len(webResp.Batches) != 2 || len(webResp.Stats) != 3 {
+		t.Fatalf("unexpected web response: %+v", webResp)
+	}
+}
+
+func TestGradingStatsWebPermissionsAndBackupRestore(t *testing.T) {
+	const token = "super-secret-never-in-backup-999"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	l, h, _ := setupGradingChannelTestApp(t, true)
+
+	adminCookie := loginTestCookie(t, h, "teacher", "admin-pass-123")
+	cookieA := loginTestCookie(t, h, "teacherA", "teacherA-pass-1")
+	cookieB := loginTestCookie(t, h, "teacherB", "teacherB-pass-1")
+
+	webPost := func(c *http.Cookie, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/biology/library/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Biology-Library", "1")
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	webGet := func(c *http.Cookie, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/biology/library/"+path, nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	pushStats := func(paperID, body string) {
+		req := httptest.NewRequest(http.MethodPost, "/biology/api/v1/grading-stats/"+paperID, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("pushStats(%s) failed: %d %s", paperID, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Teacher A owns ed-a and syncs 5E189D8EE1.
+	if rec := webPost(cookieA, "personal", `{"bag":[],"editions":[{"id":"ed-a","name":"A卷","ids":["q1"]}]}`); rec.Code != 204 {
+		t.Fatal(rec.Code)
+	}
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+sampleGradingPackJSON("5E189D8EE1", "r1")+`}`); rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	pushStats("5E189D8EE1", `{"batch_id":"b1","stats":[{"n":1,"total":50,"missed":20,"max":2,"mean":1.2}]}`)
+	// Also push stats for an unsynced paper AABBCCDDEE.
+	pushStats("AABBCCDDEE", `{"batch_id":"b1","stats":[{"n":1,"total":40,"missed":10,"max":2,"mean":1.5}]}`)
+
+	// Invalid paperId query -> 400.
+	if rec := webGet(cookieA, "grading-stats?paperId=bad"); rec.Code != 400 {
+		t.Fatalf("bad paperId should be 400, got %d", rec.Code)
+	}
+	// Teacher A can read own paper stats.
+	if rec := webGet(cookieA, "grading-stats?paperId=5E189D8EE1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"batchCount":1`) {
+		t.Fatalf("teacherA read own stats failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Teacher B cannot read Teacher A's paper stats -> 403!
+	if rec := webGet(cookieB, "grading-stats?paperId=5E189D8EE1"); rec.Code != 403 {
+		t.Fatalf("teacherB should get 403 for teacherA paper, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Teacher B querying unsynced paper AABBCCDDEE gets empty response (no leak).
+	recUnsyncedB := webGet(cookieB, "grading-stats?paperId=AABBCCDDEE")
+	if recUnsyncedB.Code != 200 {
+		t.Fatalf("teacherB unsynced query: got %d want 200", recUnsyncedB.Code)
+	}
+	var emptyResp gradingStatsWebResponse
+	if err := json.Unmarshal(recUnsyncedB.Body.Bytes(), &emptyResp); err != nil || emptyResp.BatchCount != 0 || len(emptyResp.Batches) != 0 || len(emptyResp.Stats) != 0 {
+		t.Fatalf("teacherB leaked unsynced stats: %s", recUnsyncedB.Body.String())
+	}
+	// Admin can read BOTH synced and unsynced papers!
+	if rec := webGet(adminCookie, "grading-stats?paperId=5E189D8EE1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"batchCount":1`) {
+		t.Fatalf("admin read 5E189D8EE1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := webGet(adminCookie, "grading-stats?paperId=AABBCCDDEE"); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"batchCount":1`) {
+		t.Fatalf("admin read AABBCCDDEE failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Backup as admin: must include gradingPacks & gradingStats, and must NEVER leak token.
+	recBackup := webGet(adminCookie, "backup")
+	if recBackup.Code != 200 {
+		t.Fatalf("backup failed: %d", recBackup.Code)
+	}
+	backupBytes := recBackup.Body.Bytes()
+	if bytes.Contains(backupBytes, []byte(token)) {
+		t.Fatal("SECURITY VIOLATION: BIOLOGY_INTEGRATION_TOKEN leaked into /library/backup!")
+	}
+	if !bytes.Contains(backupBytes, []byte(`"gradingPacks"`)) || !bytes.Contains(backupBytes, []byte(`"gradingStats"`)) {
+		t.Fatalf("backup missing gradingPacks/gradingStats: %s", backupBytes)
+	}
+
+	// Restore onto a fresh DB -> packs and stats must survive.
+	db2, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "restored.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := prepareLibrary(db2); err != nil {
+		t.Fatal(err)
+	}
+	l2 := &libraryPage{db: db2, dir: t.TempDir(), page: l.page, dirty: make(chan struct{}, 1)}
+	reqRestore := httptest.NewRequest(http.MethodPost, "/library/restore", bytes.NewReader(backupBytes))
+	reqRestore.Header.Set("X-Biology-Library", "1")
+	reqRestore.Header.Set("Content-Type", "application/json")
+	recRestore := httptest.NewRecorder()
+	l2.serve(recRestore, reqRestore)
+	if recRestore.Code != 204 {
+		t.Fatalf("restore failed: %d %s", recRestore.Code, recRestore.Body.String())
+	}
+	reqPull := httptest.NewRequest(http.MethodGet, "/api/v1/grading-packs/5E189D8EE1", nil)
+	reqPull.Header.Set("Authorization", "Bearer "+token)
+	recPull := httptest.NewRecorder()
+	l2.serve(recPull, reqPull)
+	if recPull.Code != 200 || !strings.Contains(recPull.Body.String(), `"BFGRID0"`) {
+		t.Fatalf("restored grading pack missing: %d %s", recPull.Code, recPull.Body.String())
+	}
+	reqStats := httptest.NewRequest(http.MethodGet, "/library/grading-stats?paperId=5E189D8EE1", nil)
+	reqStats = reqStats.WithContext(context.WithValue(reqStats.Context(), personalKey{}, "M-A"))
+	recStats := httptest.NewRecorder()
+	l2.serve(recStats, reqStats)
+	if recStats.Code != 200 || !strings.Contains(recStats.Body.String(), `"batchCount":1`) {
+		t.Fatalf("restored grading stats missing: %d %s", recStats.Code, recStats.Body.String())
+	}
+
+	// Legacy backup JSON without gradingPacks/gradingStats must still restore cleanly.
+	db3, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db3.Close()
+	if err := prepareLibrary(db3); err != nil {
+		t.Fatal(err)
+	}
+	l3 := &libraryPage{db: db3, dir: t.TempDir(), page: l.page, dirty: make(chan struct{}, 1)}
+	legacy := `{"state":{"good":["q1"]},"records":[{"id":"r1","questions":[{"id":"q1","stem":"s"}]}]}`
+	reqLegacy := httptest.NewRequest(http.MethodPost, "/library/restore", strings.NewReader(legacy))
+	reqLegacy.Header.Set("X-Biology-Library", "1")
+	reqLegacy.Header.Set("Content-Type", "application/json")
+	recLegacy := httptest.NewRecorder()
+	l3.serve(recLegacy, reqLegacy)
+	if recLegacy.Code != 204 {
+		t.Fatalf("legacy backup restore failed: %d %s", recLegacy.Code, recLegacy.Body.String())
+	}
+}

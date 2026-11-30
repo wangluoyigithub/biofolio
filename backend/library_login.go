@@ -136,6 +136,21 @@ func libraryLoginWithIDLookup(account *libraryAccount, lookupID func(username st
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(r.URL.Path, path+"api/v1/") {
+			if integrationToken() == "" {
+				writeGradingJSONError(w, http.StatusServiceUnavailable, "integration_disabled", "外部批改通道未启用")
+				return
+			}
+			subPath := strings.TrimPrefix(r.URL.Path, "/biology")
+			if _, _, ok := matchMachineGradingRoute(r.Method, subPath); ok {
+				if !verifyBearerToken(r) {
+					writeGradingJSONError(w, http.StatusUnauthorized, "unauthorized", "无效或缺失 Bearer Token")
+					return
+				}
+				app.ServeHTTP(w, r)
+				return
+			}
+		}
 		if r.Method == "GET" && r.URL.Path == "/" {
 			http.Redirect(w, r, path, http.StatusFound)
 			return

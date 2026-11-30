@@ -14,6 +14,7 @@ services:
     environment:
       BIOLOGY_AI_ENDPOINT: "${BIOLOGY_AI_ENDPOINT:-}"
       BIOLOGY_AI_TIMEOUT: "${BIOLOGY_AI_TIMEOUT:-120}"
+      BIOLOGY_INTEGRATION_TOKEN: "${BIOLOGY_INTEGRATION_TOKEN:-}"
       BIOLOGY_LIBRARY_PASSWORD: "${BIOLOGY_LIBRARY_PASSWORD:?请在项目环境变量里设置独立登录密码}"
       TZ: "${TZ:-Asia/Shanghai}"
     read_only: true

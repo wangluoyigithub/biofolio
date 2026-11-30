@@ -58,6 +58,8 @@ type libraryData struct {
 	Personal     map[string]json.RawMessage `json:"personal,omitempty"`
 	ReviewDrafts []reviewDraftBackup        `json:"reviewDrafts,omitempty"`
 	MemberIDs    map[string]string          `json:"memberIds,omitempty"`
+	GradingPacks []gradingPackBackup        `json:"gradingPacks,omitempty"`
+	GradingStats []gradingStatsBackup       `json:"gradingStats,omitempty"`
 }
 
 func safeJSONScript(b []byte) []byte {
@@ -207,6 +209,10 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 	id, _ := r.Context().Value(personalKey{}).(string)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		l.serveGradingMachineAPI(w, r)
+		return
+	}
 	if r.Method == "GET" && l.online != nil {
 		if strings.HasPrefix(r.URL.Path, "/"+picturePrefix) {
 			l.online.pictures.serve(w, strings.TrimPrefix(r.URL.Path, "/"))
@@ -359,9 +365,35 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		d.MemberIDs = l.exportMemberIDs()
+		if rows, err := l.db.Query("select paper_id,account,edition_id,schema_version,raw_json,updated_at from library_grading_packs"); err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var row gradingPackBackup
+				var raw string
+				if rows.Scan(&row.PaperID, &row.Account, &row.EditionID, &row.SchemaVersion, &raw, &row.UpdatedAt) == nil && json.Valid([]byte(raw)) {
+					row.RawJSON = json.RawMessage(raw)
+					d.GradingPacks = append(d.GradingPacks, row)
+				}
+			}
+		}
+		if rows, err := l.db.Query("select paper_id,batch_id,pushed_at,stats_json,updated_at from library_grading_stats"); err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var row gradingStatsBackup
+				var raw string
+				if rows.Scan(&row.PaperID, &row.BatchID, &row.PushedAt, &raw, &row.UpdatedAt) == nil && json.Valid([]byte(raw)) {
+					row.StatsJSON = json.RawMessage(raw)
+					d.GradingStats = append(d.GradingStats, row)
+				}
+			}
+		}
 		d.Seed = l.seed()
 		w.Header().Set("Content-Disposition", "attachment; filename=biology-library.json")
 		jsonResponse(w, d)
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/library/grading-stats" {
+		l.handleWebGetGradingStats(w, r, id)
 		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/library/records" {
@@ -420,6 +452,10 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/library/convert-docx" {
 		serveDocxToPdf(w, r, l.dir)
+		return
+	}
+	if r.URL.Path == "/library/grading-pack" {
+		l.handleWebPostGradingPack(w, r, id)
 		return
 	}
 	body, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<20))
@@ -663,6 +699,26 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "恢复失败", 500)
 					return
 				}
+			}
+		}
+		for _, pack := range d.GradingPacks {
+			if !isValidPaperID(pack.PaperID) || pack.EditionID == "" || pack.SchemaVersion == "" || !json.Valid(pack.RawJSON) {
+				continue
+			}
+			if _, e = tx.Exec("insert into library_grading_packs(paper_id,account,edition_id,schema_version,raw_json,updated_at) values(?,?,?,?,?,?) on conflict(paper_id) do update set account=excluded.account,edition_id=excluded.edition_id,schema_version=excluded.schema_version,raw_json=excluded.raw_json,updated_at=excluded.updated_at",
+				pack.PaperID, pack.Account, pack.EditionID, pack.SchemaVersion, string(pack.RawJSON), pack.UpdatedAt); e != nil {
+				http.Error(w, "恢复失败", 500)
+				return
+			}
+		}
+		for _, st := range d.GradingStats {
+			if !isValidPaperID(st.PaperID) || !isValidBatchID(st.BatchID) || !json.Valid(st.StatsJSON) {
+				continue
+			}
+			if _, e = tx.Exec("insert into library_grading_stats(paper_id,batch_id,pushed_at,stats_json,updated_at) values(?,?,?,?,?) on conflict(paper_id,batch_id) do update set pushed_at=excluded.pushed_at,stats_json=excluded.stats_json,updated_at=excluded.updated_at",
+				st.PaperID, st.BatchID, st.PushedAt, string(st.StatsJSON), st.UpdatedAt); e != nil {
+				http.Error(w, "恢复失败", 500)
+				return
 			}
 		}
 		for _, rec := range d.Records {
@@ -920,7 +976,7 @@ func (l *libraryPage) bumpRecords() {
 
 // prepareLibrary creates the tables and moves pre-split baskets to the original teacher.
 func prepareLibrary(db *sql.DB) error {
-	if _, e := db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library_member_ids(username text primary key,id text not null); CREATE TABLE IF NOT EXISTS library_review_drafts(account text not null,paper text not null,version integer not null,body text not null,primary key(account,paper));CREATE TABLE IF NOT EXISTS library_favorites(account text primary key,marks text not null); CREATE TABLE IF NOT EXISTS library_state(id integer primary key,version integer,body text); INSERT OR IGNORE INTO library_state VALUES(1,0,'{}'); CREATE TABLE IF NOT EXISTS library_records(id text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_personal(account text primary key,body text not null)"); e != nil {
+	if _, e := db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library_member_ids(username text primary key,id text not null); CREATE TABLE IF NOT EXISTS library_review_drafts(account text not null,paper text not null,version integer not null,body text not null,primary key(account,paper));CREATE TABLE IF NOT EXISTS library_favorites(account text primary key,marks text not null); CREATE TABLE IF NOT EXISTS library_state(id integer primary key,version integer,body text); INSERT OR IGNORE INTO library_state VALUES(1,0,'{}'); CREATE TABLE IF NOT EXISTS library_records(id text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_personal(account text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_grading_packs(paper_id text primary key,account text not null,edition_id text not null,schema_version text not null,raw_json text not null,updated_at text not null); CREATE TABLE IF NOT EXISTS library_grading_stats(paper_id text not null,batch_id text not null,pushed_at text not null,stats_json text not null,updated_at text not null,primary key(paper_id,batch_id))"); e != nil {
 		return e
 	}
 	// Before baskets became personal they lived in the shared state; give them to the original teacher once.
