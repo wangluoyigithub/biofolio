@@ -37,6 +37,7 @@ type gradingPackBackup struct {
 type gradingStatsBackup struct {
 	PaperID   string          `json:"paperId"`
 	BatchID   string          `json:"batchId"`
+	ClassName string          `json:"className,omitempty"`
 	PushedAt  string          `json:"pushedAt"`
 	StatsJSON json.RawMessage `json:"statsJson"`
 	UpdatedAt string          `json:"updatedAt"`
@@ -44,6 +45,7 @@ type gradingStatsBackup struct {
 
 type gradingBatchMeta struct {
 	BatchID   string `json:"batchId"`
+	ClassName string `json:"className"`
 	PushedAt  string `json:"pushedAt"`
 	UpdatedAt string `json:"updatedAt"`
 }
@@ -65,9 +67,10 @@ type gradingStatsWebResponse struct {
 }
 
 type machineGradingStatsRequest struct {
-	BatchID  string                   `json:"batch_id"`
-	PushedAt string                   `json:"pushed_at"`
-	Stats    []machineGradingStatItem `json:"stats"`
+	BatchID   string                   `json:"batch_id"`
+	ClassName string                   `json:"class_name"`
+	PushedAt  string                   `json:"pushed_at"`
+	Stats     []machineGradingStatItem `json:"stats"`
 }
 
 type machineGradingStatItem struct {
@@ -83,6 +86,7 @@ type machineGradingStatsResponse struct {
 	OK         bool              `json:"ok"`
 	PaperID    string            `json:"paper_id"`
 	BatchID    string            `json:"batch_id"`
+	ClassName  string            `json:"class_name,omitempty"`
 	BatchCount int               `json:"batch_count"`
 	Stats      []gradingStatItem `json:"stats"`
 }
@@ -127,6 +131,16 @@ func isValidPaperID(s string) bool {
 func isValidBatchID(s string) bool {
 	n := utf8.RuneCountInString(s)
 	if n < 1 || n > 128 {
+		return false
+	}
+	return strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func isValidClassName(s string) bool {
+	if s == "" {
+		return true
+	}
+	if utf8.RuneCountInString(s) > 64 {
 		return false
 	}
 	return strings.IndexFunc(s, unicode.IsControl) < 0
@@ -264,6 +278,12 @@ func (l *libraryPage) handleMachinePostGradingStats(w http.ResponseWriter, r *ht
 		return
 	}
 
+	className := strings.TrimSpace(req.ClassName)
+	if !isValidClassName(className) {
+		writeGradingJSONError(w, http.StatusBadRequest, "invalid_class_name", "class_name 须不超过 64 个非控制字符")
+		return
+	}
+
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	pushedAt := strings.TrimSpace(req.PushedAt)
 	if pushedAt == "" {
@@ -351,13 +371,14 @@ func (l *libraryPage) handleMachinePostGradingStats(w http.ResponseWriter, r *ht
 		return
 	}
 
-	_, err = l.db.Exec(`insert into library_grading_stats(paper_id,batch_id,pushed_at,stats_json,updated_at)
-		values(?,?,?,?,?)
+	_, err = l.db.Exec(`insert into library_grading_stats(paper_id,batch_id,class_name,pushed_at,stats_json,updated_at)
+		values(?,?,?,?,?,?)
 		on conflict(paper_id,batch_id) do update set
+			class_name=excluded.class_name,
 			pushed_at=excluded.pushed_at,
 			stats_json=excluded.stats_json,
 			updated_at=excluded.updated_at`,
-		paperID, batchID, pushedAt, string(statsBytes), nowUTC)
+		paperID, batchID, className, pushedAt, string(statsBytes), nowUTC)
 	if err != nil {
 		writeGradingJSONError(w, http.StatusInternalServerError, "internal_error", "保存阅卷汇总失败")
 		return
@@ -373,6 +394,7 @@ func (l *libraryPage) handleMachinePostGradingStats(w http.ResponseWriter, r *ht
 		OK:         true,
 		PaperID:    paperID,
 		BatchID:    batchID,
+		ClassName:  className,
 		BatchCount: len(batches),
 		Stats:      aggregated,
 	})
@@ -578,8 +600,42 @@ func round4(v float64) float64 {
 	return r
 }
 
+func ensureGradingStatsClassNameColumn(db *sql.DB) error {
+	rows, err := db.Query("pragma table_info(library_grading_stats)")
+	if err != nil {
+		return err
+	}
+	hasClassName := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "class_name" {
+			hasClassName = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasClassName {
+		return nil
+	}
+	_, err = db.Exec("alter table library_grading_stats add column class_name text not null default ''")
+	return err
+}
+
 func (l *libraryPage) aggregateGradingStats(paperID string) ([]gradingBatchMeta, []gradingStatItem, error) {
-	rows, err := l.db.Query(`select batch_id, pushed_at, stats_json, updated_at
+	rows, err := l.db.Query(`select batch_id, class_name, pushed_at, stats_json, updated_at
 		from library_grading_stats
 		where paper_id=?
 		order by pushed_at asc, batch_id asc`, paperID)
@@ -594,7 +650,7 @@ func (l *libraryPage) aggregateGradingStats(paperID string) ([]gradingBatchMeta,
 	for rows.Next() {
 		var meta gradingBatchMeta
 		var statsJSON string
-		if err := rows.Scan(&meta.BatchID, &meta.PushedAt, &statsJSON, &meta.UpdatedAt); err != nil {
+		if err := rows.Scan(&meta.BatchID, &meta.ClassName, &meta.PushedAt, &statsJSON, &meta.UpdatedAt); err != nil {
 			return nil, nil, err
 		}
 		batches = append(batches, meta)
@@ -627,15 +683,20 @@ func (l *libraryPage) aggregateGradingStats(paperID string) ([]gradingBatchMeta,
 		total := 0
 		missed := 0
 		var knownMax float64
+		hasAnyMean := false
 		for _, e := range entries {
 			total += e.Total
 			missed += e.Missed
 			if e.Max != nil && *e.Max > 0 {
 				knownMax = *e.Max
 			}
+			if e.Total > 0 && e.Mean != nil {
+				hasAnyMean = true
+			}
 		}
 
-		allHaveScore := knownMax > 0
+		// Tier 1: weighted mean & lossRate when max > 0 and mean (or lossRate alongside mean) is present.
+		allHaveScore := knownMax > 0 && hasAnyMean
 		totalScore := 0.0
 		totalMaxScore := 0.0
 		if allHaveScore {
@@ -664,6 +725,22 @@ func (l *libraryPage) aggregateGradingStats(paperID string) ([]gradingBatchMeta,
 			}
 		}
 
+		// Tier 2: weighted lossRate when mean is absent but every positive-total batch provides lossRate.
+		allHaveLossRate := total > 0
+		weightedLossSum := 0.0
+		if allHaveLossRate {
+			for _, e := range entries {
+				if e.Total <= 0 {
+					continue
+				}
+				if e.LossRate == nil {
+					allHaveLossRate = false
+					break
+				}
+				weightedLossSum += clamp01(*e.LossRate) * float64(e.Total)
+			}
+		}
+
 		agg := gradingStatItem{
 			N:      n,
 			Missed: missed,
@@ -674,12 +751,16 @@ func (l *libraryPage) aggregateGradingStats(paperID string) ([]gradingBatchMeta,
 			agg.Max = &m
 		}
 		if total > 0 {
-			if allHaveScore && totalMaxScore > 0 {
+			switch {
+			case allHaveScore && totalMaxScore > 0:
 				meanVal := round4(totalScore / float64(total))
 				lossVal := round4(clamp01(1.0 - totalScore/totalMaxScore))
 				agg.Mean = &meanVal
 				agg.LossRate = &lossVal
-			} else {
+			case allHaveLossRate:
+				lossVal := round4(clamp01(weightedLossSum / float64(total)))
+				agg.LossRate = &lossVal
+			default:
 				lossVal := round4(clamp01(float64(missed) / float64(total)))
 				agg.LossRate = &lossVal
 			}

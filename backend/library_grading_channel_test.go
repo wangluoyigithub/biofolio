@@ -353,17 +353,17 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 
 	// Reject unknown fields & student PII fields strictly with 400!
 	piiPayloads := []string{
-		`{"batch_id":"b1","students":[{"id":"1001","name":"张三"}],"stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","student_id":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","student_name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","学号":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","姓名":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","answers":{"1":"A"},"stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","details":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","records":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
-		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"student_name":"张三"}]}`,
-		`{"batch_id":"b1","stats":[{"n":1,"total":10,"missed":2,"unknown_field":1}]}`,
+		`{"batch_id":"B-20261126-092530-001","class_name":"高三1班","students":[{"id":"1001","name":"张三"}],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","class_name":"高三1班","student_id":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","class_name":"高三1班","student_name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","name":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","学号":"1001","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","姓名":"张三","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","answers":{"1":"A"},"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","details":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","records":[],"stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","stats":[{"n":1,"total":10,"missed":2,"student_name":"张三"}]}`,
+		`{"batch_id":"B-20261126-092530-001","stats":[{"n":1,"total":10,"missed":2,"unknown_field":1}]}`,
 	}
 	for i, payload := range piiPayloads {
 		if rec := push("5E189D8EE1", "application/json", payload); rec.Code != http.StatusBadRequest {
@@ -371,11 +371,13 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 		}
 	}
 
-	// Reject malformed / invalid field values & trailing JSON tokens.
+	// Reject malformed / invalid field values & trailing JSON tokens (including invalid class_name).
 	invalidPayloads := []string{
 		`{"batch_id":"","stats":[{"n":1,"total":10,"missed":2}]}`,
 		`{"batch_id":"bad\nctrl","stats":[{"n":1,"total":10,"missed":2}]}`,
 		`{"batch_id":"` + strings.Repeat("a", 129) + `","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","class_name":"` + strings.Repeat("班", 65) + `","stats":[{"n":1,"total":10,"missed":2}]}`,
+		`{"batch_id":"B-20261126-092530-001","class_name":"高三\t1班","stats":[{"n":1,"total":10,"missed":2}]}`,
 		`{"batch_id":"b1","pushed_at":"not-a-time","stats":[{"n":1,"total":10,"missed":2}]}`,
 		`{"batch_id":"b1","stats":[]}`,
 		`{"batch_id":"b1","stats":[{"n":0,"total":10,"missed":2}]}`,
@@ -396,17 +398,19 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 		}
 	}
 
-	// Batch 1 (class-1, 40 students):
-	// Q1: max=2, mean=1.5 -> score=60 / 80
-	// Q2: max=6, mean=4.5 -> score=180 / 240
-	// Q3: no max/mean, missed=8 / 40
+	// Unequal class sizes (30 students vs 50 students) with string batch_code & class_name:
+	// Batch 1 ("B-20261126-092530-001", "高三1班", 30 students):
+	//   Q1 (mean + max): max=10, mean=8.0, lossRate=0.20, missed=6
+	//   Q2 (lossRate only, no mean/max): lossRate=0.20, missed=15 (partial-credit multi-choice)
+	//   Q3 (neither mean nor lossRate): missed=6 / 30
 	batch1 := `{
-		"batch_id": "class-1",
-		"pushed_at": "2026-11-30T10:00:00+08:00",
+		"batch_id": "B-20261126-092530-001",
+		"class_name": "高三1班",
+		"pushed_at": "2026-11-26T09:25:30+08:00",
 		"stats": [
-			{"n": 1, "total": 40, "missed": 10, "max": 2, "mean": 1.5, "lossRate": 0.25},
-			{"n": 2, "total": 40, "missed": 25, "max": 6, "mean": 4.5, "lossRate": 0.25},
-			{"n": 3, "total": 40, "missed": 8}
+			{"n": 1, "total": 30, "missed": 6, "max": 10, "mean": 8.0, "lossRate": 0.2},
+			{"n": 2, "total": 30, "missed": 15, "lossRate": 0.2},
+			{"n": 3, "total": 30, "missed": 6}
 		]
 	}`
 	rec1 := push("5E189D8EE1", "application/json; charset=utf-8", batch1)
@@ -415,16 +419,18 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 	}
 	assertSecurityHeaders(t, rec1.Header())
 
-	// Batch 2 (class-2, 60 students):
-	// Q1: max=2, lossRate=0.5 (no mean given -> restored mean=1.0 -> score=60 / 120)
-	// Q2: max=6, mean=3.0 -> score=180 / 360
-	// Q3: no max/mean, missed=22 / 60
+	// Batch 2 ("B-20261126-101500-002", "高三2班", 50 students):
+	//   Q1 (mean + max): max=10, mean=4.0, lossRate=0.60, missed=30
+	//   Q2 (lossRate only, no mean/max): lossRate=0.60, missed=45
+	//   Q3 (neither mean nor lossRate): missed=30 / 50
 	batch2 := `{
-		"batch_id": "class-2",
+		"batch_id": "B-20261126-101500-002",
+		"class_name": "高三2班",
+		"pushed_at": "2026-11-26T10:15:00+08:00",
 		"stats": [
-			{"n": 1, "total": 60, "missed": 30, "max": 2, "lossRate": 0.5},
-			{"n": 2, "total": 60, "missed": 45, "max": 6, "mean": 3.0},
-			{"n": 3, "total": 60, "missed": 22}
+			{"n": 1, "total": 50, "missed": 30, "max": 10, "mean": 4.0, "lossRate": 0.6},
+			{"n": 2, "total": 50, "missed": 45, "lossRate": 0.6},
+			{"n": 3, "total": 50, "missed": 30}
 		]
 	}`
 	rec2 := push("5E189D8EE1", "application/json", batch2)
@@ -435,38 +441,48 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &pushResp); err != nil {
 		t.Fatal(err)
 	}
-	if !pushResp.OK || pushResp.PaperID != "5E189D8EE1" || pushResp.BatchID != "class-2" || pushResp.BatchCount != 2 {
+	if !pushResp.OK || pushResp.PaperID != "5E189D8EE1" || pushResp.BatchID != "B-20261126-101500-002" || pushResp.ClassName != "高三2班" || pushResp.BatchCount != 2 {
 		t.Fatalf("unexpected push response header: %+v", pushResp)
 	}
 	if len(pushResp.Stats) != 3 {
 		t.Fatalf("want 3 aggregated questions, got %d", len(pushResp.Stats))
 	}
-	// Q1: total=100, missed=40, score=120/200 -> mean=1.2, lossRate=0.4
+
+	// Q1: total=80, missed=36
+	//   Weighted mean = (8.0*30 + 4.0*50)/80 = 440/80 = 5.5 (NOT unweighted 6.0!)
+	//   Weighted lossRate = 1 - 5.5/10 = 0.45 (NOT unweighted 0.40!)
 	q1 := pushResp.Stats[0]
-	if q1.N != 1 || q1.Total != 100 || q1.Missed != 40 || q1.Mean == nil || math.Abs(*q1.Mean-1.2) > 1e-6 || q1.LossRate == nil || math.Abs(*q1.LossRate-0.4) > 1e-6 {
-		t.Fatalf("unexpected Q1 aggregate: %+v", q1)
+	if q1.N != 1 || q1.Total != 80 || q1.Missed != 36 || q1.Mean == nil || math.Abs(*q1.Mean-5.5) > 1e-6 || q1.LossRate == nil || math.Abs(*q1.LossRate-0.45) > 1e-6 {
+		t.Fatalf("unexpected Q1 weighted aggregate: %+v", q1)
 	}
-	// Q2: total=100, missed=70, score=360/600 -> mean=3.6, lossRate=0.4
-	q2 := pushResp.Stats[1]
-	if q2.N != 2 || q2.Total != 100 || q2.Missed != 70 || q2.Mean == nil || math.Abs(*q2.Mean-3.6) > 1e-6 || q2.LossRate == nil || math.Abs(*q2.LossRate-0.4) > 1e-6 {
-		t.Fatalf("unexpected Q2 aggregate: %+v", q2)
-	}
-	// Q3: total=100, missed=30, no max -> mean=nil, lossRate=0.3
-	q3 := pushResp.Stats[2]
-	if q3.N != 3 || q3.Total != 100 || q3.Missed != 30 || q3.Mean != nil || q3.LossRate == nil || math.Abs(*q3.LossRate-0.3) > 1e-6 {
-		t.Fatalf("unexpected Q3 aggregate: %+v", q3)
+	if math.Abs(*q1.LossRate-0.4) < 1e-3 || math.Abs(*q1.Mean-6.0) < 1e-3 {
+		t.Fatalf("Q1 appears to use unweighted arithmetic average instead of total-weighted average: %+v", q1)
 	}
 
-	// Idempotent re-push of class-1 with different numbers (30 students, Q2 mean=4.0 -> score=120/180):
-	// Combined with class-2 (60 students, Q2 mean=3.0 -> score=180/360):
-	// total=90, totalScore=300, totalMax=540 -> mean=300/90=3.3333, lossRate=1-300/540=0.4444.
+	// Q2 (lossRate-only without mean/max):
+	//   Weighted lossRate = (0.2*30 + 0.6*50)/80 = 36/80 = 0.45 (NOT unweighted 0.40 and NOT missed/total 60/80=0.75!)
+	q2 := pushResp.Stats[1]
+	if q2.N != 2 || q2.Total != 80 || q2.Missed != 60 || q2.Mean != nil || q2.LossRate == nil || math.Abs(*q2.LossRate-0.45) > 1e-6 {
+		t.Fatalf("unexpected Q2 lossRate-weighted aggregate: %+v", q2)
+	}
+
+	// Q3 (no mean, no lossRate): fallback missed/total = 36/80 = 0.45
+	q3 := pushResp.Stats[2]
+	if q3.N != 3 || q3.Total != 80 || q3.Missed != 36 || q3.Mean != nil || q3.LossRate == nil || math.Abs(*q3.LossRate-0.45) > 1e-6 {
+		t.Fatalf("unexpected Q3 fallback aggregate: %+v", q3)
+	}
+
+	// Idempotent re-push of B-20261126-092530-001 (e.g. unlocked & re-committed with updated class_name & scores):
+	//   New class-1: total=30, Q1 mean=6.0 -> score=180; class-2: total=50, Q1 mean=4.0 -> score=200
+	//   Combined Q1: total=80, weightedMean = 380/80 = 4.75, lossRate = 1 - 4.75/10 = 0.525
 	batch1Retry := `{
-		"batch_id": "class-1",
-		"pushed_at": "2026-11-30T11:00:00+08:00",
+		"batch_id": "B-20261126-092530-001",
+		"class_name": "高三1班（复核）",
+		"pushed_at": "2026-11-26T11:30:00+08:00",
 		"stats": [
-			{"n": 1, "total": 30, "missed": 6, "max": 2, "mean": 1.6},
-			{"n": 2, "total": 30, "missed": 15, "max": 6, "mean": 4.0},
-			{"n": 3, "total": 30, "missed": 9}
+			{"n": 1, "total": 30, "missed": 12, "max": 10, "mean": 6.0, "lossRate": 0.4},
+			{"n": 2, "total": 30, "missed": 18, "lossRate": 0.4},
+			{"n": 3, "total": 30, "missed": 12}
 		]
 	}`
 	recRetry := push("5E189D8EE1", "application/json", batch1Retry)
@@ -480,12 +496,12 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 	if retryResp.BatchCount != 2 {
 		t.Fatalf("idempotent retry should keep batch_count=2, got %d", retryResp.BatchCount)
 	}
-	q2Retry := retryResp.Stats[1]
-	if q2Retry.Total != 90 || q2Retry.Missed != 60 || q2Retry.Mean == nil || math.Abs(*q2Retry.Mean-3.3333) > 1e-6 || q2Retry.LossRate == nil || math.Abs(*q2Retry.LossRate-0.4444) > 1e-6 {
-		t.Fatalf("unexpected Q2 retry aggregate: %+v", q2Retry)
+	q1Retry := retryResp.Stats[0]
+	if q1Retry.Total != 80 || q1Retry.Missed != 42 || q1Retry.Mean == nil || math.Abs(*q1Retry.Mean-4.75) > 1e-6 || q1Retry.LossRate == nil || math.Abs(*q1Retry.LossRate-0.525) > 1e-6 {
+		t.Fatalf("unexpected Q1 retry aggregate: %+v", q1Retry)
 	}
 
-	// Verify admin web GET /biology/library/grading-stats returns the same aggregated result.
+	// Verify admin web GET /biology/library/grading-stats returns className on batches[] and updated aggregate.
 	reqWeb := httptest.NewRequest(http.MethodGet, "/biology/library/grading-stats?paperId=5E189D8EE1", nil)
 	reqWeb.AddCookie(adminCookie)
 	recWeb := httptest.NewRecorder()
@@ -499,6 +515,13 @@ func TestGradingStatsPushIdempotentAndWeightedAggregation(t *testing.T) {
 	}
 	if webResp.PaperID != "5E189D8EE1" || webResp.BatchCount != 2 || len(webResp.Batches) != 2 || len(webResp.Stats) != 3 {
 		t.Fatalf("unexpected web response: %+v", webResp)
+	}
+	byBatch := map[string]string{}
+	for _, b := range webResp.Batches {
+		byBatch[b.BatchID] = b.ClassName
+	}
+	if byBatch["B-20261126-092530-001"] != "高三1班（复核）" || byBatch["B-20261126-101500-002"] != "高三2班" {
+		t.Fatalf("unexpected batches className map: %+v", byBatch)
 	}
 }
 
@@ -545,9 +568,9 @@ func TestGradingStatsWebPermissionsAndBackupRestore(t *testing.T) {
 	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+sampleGradingPackJSON("5E189D8EE1", "r1")+`}`); rec.Code != 200 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
-	pushStats("5E189D8EE1", `{"batch_id":"b1","stats":[{"n":1,"total":50,"missed":20,"max":2,"mean":1.2}]}`)
+	pushStats("5E189D8EE1", `{"batch_id":"B-20261126-092530-001","class_name":"高三1班","stats":[{"n":1,"total":50,"missed":20,"max":2,"mean":1.2,"lossRate":0.4}]}`)
 	// Also push stats for an unsynced paper AABBCCDDEE.
-	pushStats("AABBCCDDEE", `{"batch_id":"b1","stats":[{"n":1,"total":40,"missed":10,"max":2,"mean":1.5}]}`)
+	pushStats("AABBCCDDEE", `{"batch_id":"B-20261126-092530-002","class_name":"高三2班","stats":[{"n":1,"total":40,"missed":10,"max":2,"mean":1.5,"lossRate":0.25}]}`)
 
 	// Invalid paperId query -> 400.
 	if rec := webGet(cookieA, "grading-stats?paperId=bad"); rec.Code != 400 {
@@ -620,8 +643,27 @@ func TestGradingStatsWebPermissionsAndBackupRestore(t *testing.T) {
 	reqStats = reqStats.WithContext(context.WithValue(reqStats.Context(), personalKey{}, "M-A"))
 	recStats := httptest.NewRecorder()
 	l2.serve(recStats, reqStats)
-	if recStats.Code != 200 || !strings.Contains(recStats.Body.String(), `"batchCount":1`) {
-		t.Fatalf("restored grading stats missing: %d %s", recStats.Code, recStats.Body.String())
+	if recStats.Code != 200 || !strings.Contains(recStats.Body.String(), `"batchCount":1`) || !strings.Contains(recStats.Body.String(), `"className":"高三1班"`) {
+		t.Fatalf("restored grading stats missing batch or className: %d %s", recStats.Code, recStats.Body.String())
+	}
+
+	// Legacy DB upgrade: pre-existing library_grading_stats table without class_name column is safely migrated by prepareLibrary.
+	dbMig, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "migrate.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbMig.Close()
+	if _, err := dbMig.Exec(`CREATE TABLE library_grading_stats(paper_id text not null,batch_id text not null,pushed_at text not null,stats_json text not null,updated_at text not null,primary key(paper_id,batch_id));
+		INSERT INTO library_grading_stats VALUES('5E189D8EE1','B-LEGACY-001','2026-11-25T08:00:00Z','[{"n":1,"total":40,"missed":8,"max":2,"mean":1.6,"lossRate":0.2}]','2026-11-25T08:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareLibrary(dbMig); err != nil {
+		t.Fatalf("prepareLibrary migration failed: %v", err)
+	}
+	lMig := &libraryPage{db: dbMig}
+	batchesMig, statsMig, err := lMig.aggregateGradingStats("5E189D8EE1")
+	if err != nil || len(batchesMig) != 1 || batchesMig[0].BatchID != "B-LEGACY-001" || batchesMig[0].ClassName != "" || len(statsMig) != 1 {
+		t.Fatalf("migrated aggregate failed: err=%v batches=%+v stats=%+v", err, batchesMig, statsMig)
 	}
 
 	// Legacy backup JSON without gradingPacks/gradingStats must still restore cleanly.

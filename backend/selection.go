@@ -376,12 +376,12 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if rows, err := l.db.Query("select paper_id,batch_id,pushed_at,stats_json,updated_at from library_grading_stats"); err == nil {
+		if rows, err := l.db.Query("select paper_id,batch_id,class_name,pushed_at,stats_json,updated_at from library_grading_stats"); err == nil {
 			defer rows.Close()
 			for rows.Next() {
 				var row gradingStatsBackup
 				var raw string
-				if rows.Scan(&row.PaperID, &row.BatchID, &row.PushedAt, &raw, &row.UpdatedAt) == nil && json.Valid([]byte(raw)) {
+				if rows.Scan(&row.PaperID, &row.BatchID, &row.ClassName, &row.PushedAt, &raw, &row.UpdatedAt) == nil && json.Valid([]byte(raw)) {
 					row.StatsJSON = json.RawMessage(raw)
 					d.GradingStats = append(d.GradingStats, row)
 				}
@@ -712,11 +712,11 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, st := range d.GradingStats {
-			if !isValidPaperID(st.PaperID) || !isValidBatchID(st.BatchID) || !json.Valid(st.StatsJSON) {
+			if !isValidPaperID(st.PaperID) || !isValidBatchID(st.BatchID) || !isValidClassName(strings.TrimSpace(st.ClassName)) || !json.Valid(st.StatsJSON) {
 				continue
 			}
-			if _, e = tx.Exec("insert into library_grading_stats(paper_id,batch_id,pushed_at,stats_json,updated_at) values(?,?,?,?,?) on conflict(paper_id,batch_id) do update set pushed_at=excluded.pushed_at,stats_json=excluded.stats_json,updated_at=excluded.updated_at",
-				st.PaperID, st.BatchID, st.PushedAt, string(st.StatsJSON), st.UpdatedAt); e != nil {
+			if _, e = tx.Exec("insert into library_grading_stats(paper_id,batch_id,class_name,pushed_at,stats_json,updated_at) values(?,?,?,?,?,?) on conflict(paper_id,batch_id) do update set class_name=excluded.class_name,pushed_at=excluded.pushed_at,stats_json=excluded.stats_json,updated_at=excluded.updated_at",
+				st.PaperID, st.BatchID, strings.TrimSpace(st.ClassName), st.PushedAt, string(st.StatsJSON), st.UpdatedAt); e != nil {
 				http.Error(w, "恢复失败", 500)
 				return
 			}
@@ -976,8 +976,11 @@ func (l *libraryPage) bumpRecords() {
 
 // prepareLibrary creates the tables and moves pre-split baskets to the original teacher.
 func prepareLibrary(db *sql.DB) error {
-	if _, e := db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library_member_ids(username text primary key,id text not null); CREATE TABLE IF NOT EXISTS library_review_drafts(account text not null,paper text not null,version integer not null,body text not null,primary key(account,paper));CREATE TABLE IF NOT EXISTS library_favorites(account text primary key,marks text not null); CREATE TABLE IF NOT EXISTS library_state(id integer primary key,version integer,body text); INSERT OR IGNORE INTO library_state VALUES(1,0,'{}'); CREATE TABLE IF NOT EXISTS library_records(id text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_personal(account text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_grading_packs(paper_id text primary key,account text not null,edition_id text not null,schema_version text not null,raw_json text not null,updated_at text not null); CREATE TABLE IF NOT EXISTS library_grading_stats(paper_id text not null,batch_id text not null,pushed_at text not null,stats_json text not null,updated_at text not null,primary key(paper_id,batch_id))"); e != nil {
+	if _, e := db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library_member_ids(username text primary key,id text not null); CREATE TABLE IF NOT EXISTS library_review_drafts(account text not null,paper text not null,version integer not null,body text not null,primary key(account,paper));CREATE TABLE IF NOT EXISTS library_favorites(account text primary key,marks text not null); CREATE TABLE IF NOT EXISTS library_state(id integer primary key,version integer,body text); INSERT OR IGNORE INTO library_state VALUES(1,0,'{}'); CREATE TABLE IF NOT EXISTS library_records(id text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_personal(account text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_grading_packs(paper_id text primary key,account text not null,edition_id text not null,schema_version text not null,raw_json text not null,updated_at text not null); CREATE TABLE IF NOT EXISTS library_grading_stats(paper_id text not null,batch_id text not null,class_name text not null default '',pushed_at text not null,stats_json text not null,updated_at text not null,primary key(paper_id,batch_id))"); e != nil {
 		return e
+	}
+	if err := ensureGradingStatsClassNameColumn(db); err != nil {
+		return err
 	}
 	// Before baskets became personal they lived in the shared state; give them to the original teacher once.
 	_, e := db.Exec("INSERT OR IGNORE INTO library_personal(account,body) SELECT ''," + fmt.Sprintf(personalSeed, "body", "body") + " FROM library_state WHERE id=1")

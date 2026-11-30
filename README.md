@@ -15,7 +15,7 @@
 若需与外部阅卷系统免传文件联动，可在容器环境变量中设置 `BIOLOGY_INTEGRATION_TOKEN`（留空则默认关闭，所有 `/biology/api/v1/*` 均返回 `503`）。该密钥仅保存在环境变量中，绝不下发前端、不写入 SQLite 也不进入整库备份。
 
 - **方向 1（批改包缓存与免登录拉取）**：教师在「阅读试卷」页执行学生版 PDF/打印、导出批改包 JSON 或 Word/PDF 一键封版盖章时，前端会静默同步最新 `v2.1` 批改包至服务端；阅读页亦提供一键「同步批改包」按钮（支持历史旧卷补入库）。外部阅卷系统凭 `Authorization: Bearer <BIOLOGY_INTEGRATION_TOKEN>` 调用 `GET /biology/api/v1/grading-packs/{paper_id}`（无账号本机模式为 `/api/v1/grading-packs/{paper_id}`）即可原样拉取完整批改包 JSON（未同步时返回 `404` `grading_pack_not_synced`）。
-- **方向 2（终审匿名汇总回流）**：阅卷人工终审后，外部系统凭同一 Bearer Token 调用 `POST /biology/api/v1/grading-stats/{paper_id}`（无账号本机模式为 `/api/v1/grading-stats/{paper_id}`），仅允许提交纯匿名逐题汇总（`batch_id`、`pushed_at`、`stats[].{n,total,missed,lossRate,max,mean}`，任何未知字段或学生个人明细字段均返回 `400` 拒绝）。服务端按 `(paper_id, batch_id)` 幂等落库并按实考人数加权汇总全年级失分率与均分；教师在阅读页可查看汇总并按阈值主动一键标易错题（展示阶段绝不覆盖未保存的试题篮或编辑态）。
+- **方向 2（终审匿名汇总回流）**：阅卷人工终审后，外部系统凭同一 Bearer Token 调用 `POST /biology/api/v1/grading-stats/{paper_id}`（无账号本机模式为 `/api/v1/grading-stats/{paper_id}`），仅允许提交纯匿名逐题汇总（`batch_id` 字符串批次码、可选非隐私 `class_name` 班级名、`pushed_at`、`stats[].{n,total,missed,lossRate,max,mean}`，任何未知字段或学生个人明细字段均返回 `400` 拒绝）。服务端按 `(paper_id, batch_id)` 幂等落库并按实考人数 `total` 加权汇总全年级均分与失分率；教师在阅读页可查看汇总班级/批次并按阈值主动一键标易错题（展示阶段绝不覆盖未保存的试题篮或编辑态）。
 - **最小白名单隔离**：Bearer Token 仅对上述两条机器接口生效，访问 `/biology/library/*`、`/biology/account`、`/biology/members` 等任何其他路径仍强制要求原有 Cookie 登录会话。
 
 ## 多教师共用题库
