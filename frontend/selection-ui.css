@@ -109,6 +109,8 @@ dialog button, .paper-tools button { line-height: 1.45; }
 .import-page .pick-list,.import-page .photo-picks { max-height: none; overflow: visible; }
 .import-page .pick-list { border-block: 1px solid var(--line); }
 .import-page .import-footer { position: sticky; bottom: 0; background: var(--box); border-top: 1px solid var(--line); padding: 10px 0 max(10px,env(safe-area-inset-bottom)); }
+.import-compose-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); color: var(--fg); cursor: pointer; white-space: nowrap; }
+.import-compose-toggle input { width: auto; margin: 0; }
 .import-page .import-face { max-width: 52em; }
 @media(max-width:760px){.import-page{padding-bottom:16px}.import-page button{min-height:44px}}
 .pick-list > div { padding: 6px; }.pick-list > div + div { border-top: 1px solid var(--line); }

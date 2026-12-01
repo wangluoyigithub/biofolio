@@ -28,6 +28,30 @@ function basketSection(q) {
   if (['多选题','多项选择题'].includes(q.type)) return 2;
   return 3;
 }
+function parsePaperQuestionNo(raw) {
+  const text = String(raw ?? '').normalize('NFKC').trim();
+  if (!text) return { group: 3, num: Infinity, sub: Infinity, raw: '' };
+  let m = /^(?:第\s*)?(\d+)(?:\s*[-.．_（(]\s*(\d+)\s*[)）]?)?\s*[.．、]?\s*题?$/.exec(text);
+  if (m) return { group: 0, num: Number(m[1]), sub: m[2] ? Number(m[2]) : 0, raw: text };
+  m = /^例\s*(\d+)(?:\s*[-.．_（(]\s*(\d+)\s*[)）]?)?$/.exec(text);
+  if (m) return { group: 1, num: Number(m[1]), sub: m[2] ? Number(m[2]) : 0, raw: text };
+  m = /(\d+)/.exec(text);
+  if (m) return { group: 2, num: Number(m[1]), sub: 0, raw: text };
+  return { group: 3, num: Infinity, sub: Infinity, raw: text };
+}
+function comparePaperQuestionNo(a, b) {
+  const ka = parsePaperQuestionNo(a), kb = parsePaperQuestionNo(b);
+  if (ka.group !== kb.group) return ka.group - kb.group;
+  if (ka.num !== kb.num) return ka.num - kb.num;
+  if (ka.sub !== kb.sub) return ka.sub - kb.sub;
+  return ka.raw.localeCompare(kb.raw, 'zh-CN', { numeric: true });
+}
+function paperQuestionNoFor(sources, paperId) {
+  const nums = (sources || []).filter(([id]) => id === paperId).map(([, n]) => n);
+  if (!nums.length) return '';
+  nums.sort(comparePaperQuestionNo);
+  return nums[0];
+}
 
 // Keep exact evidence of a shared figure or a substantial introductory passage.
 async function materialKeys(q) {
@@ -815,6 +839,55 @@ const selectionTools = {
       this.$refs.paperOverview?.close();if(this.$refs.scopeDialog?.open)this.$refs.scopeDialog.close();
       this.closeGradeTab(true);this.gradeDraft=null;this.overviewItem=null;this.draftMarks=null;this.examOverride=null;this.draftImgTiers={};
       this.$refs.basket?.close();this.basketDocked=false;this.paperName='';location.hash='review/'+encodeURIComponent(item.id);this.syncPage();
+    },
+    composeFromImportedPaper(paperId,opts={}){
+      if(!paperId)return false;
+      const matched=this.formalQuestions.filter(q=>this.sourcesOf(q).some(([id])=>id===paperId));
+      if(!matched.length){
+        this.notify('这份原卷还没有已收录的题目，请先去核题或框选切题。');
+        return false;
+      }
+      const ordered=matched
+        .map((q,idx)=>({q,idx,sec:basketSection(q),no:paperQuestionNoFor(this.sourcesOf(q),paperId)}))
+        .sort((a,b)=>(a.sec-b.sec)||comparePaperQuestionNo(a.no,b.no)||(a.idx-b.idx))
+        .map(row=>row.q);
+      const name=this.paperLabel(paperId);
+      const total=Number(this.reviewablePapers?.[paperId])||0;
+      if(!opts?.skipPartialConfirm && total>ordered.length){
+        if(!confirm('「'+name+'」原卷识别出 '+total+' 题，目前只收录了 '+ordered.length+' 题。要直接按已收录的 '+ordered.length+' 题按批改版组卷吗？'))return false;
+      }
+      const validPurposes=(this.purposes||[]).filter(p=>p&&!['全部用途','未分类'].includes(p));
+      const exams=this.examPurposes||[];
+      const purpose=validPurposes.find(p=>!exams.includes(p))||validPurposes[0]||'练习';
+      const item={
+        id:selectionUUID(),
+        isExam:false,
+        purpose,
+        name,
+        date:new Date().toLocaleString('zh-CN'),
+        formatId:BUILTIN_GRADING_FORMAT_ID,
+        ids:ordered.map(q=>q.id),
+        versions:Object.fromEntries(ordered.map(q=>[q.id,q.revision||0])),
+        fixes:Object.fromEntries(ordered.filter(q=>this.fixes[q.id]).map(q=>[q.id,{...this.fixes[q.id]}])),
+        marked:[],
+        stats:[]
+      };
+      const undo=()=>{
+        const idx=this.editions.indexOf(item);
+        if(idx>=0)this.editions.splice(idx,1);
+      };
+      this.editions.unshift(item);
+      try{
+        this.save(undo);
+      }catch(error){
+        undo();
+        this.notify(error.message||'未能保存，请检查存储空间。');
+        return false;
+      }
+      location.hash='review/'+encodeURIComponent(item.id);
+      this.syncPage();
+      this.notify('已按批改版格式生成「'+item.name+'」（共 '+ordered.length+' 题），可直接导出 PDF / Word 或批改包。');
+      return item;
     },
     startEditEditionMeta(edition){
       this.editionEditTarget=edition;
