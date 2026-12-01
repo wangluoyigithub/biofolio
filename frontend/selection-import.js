@@ -807,6 +807,7 @@ const paperImports={
     },
     tagText(id){const t=this.paperTags[id];return t?[t.grade,t.scope].filter(Boolean):[]},
     startTags(id){
+      this.cancelTagAiClassify?.();
       const t=this.paperTags[id]||{};
       this.tagId=id;this.tagDraft={year:t.year||'',grade:t.grade||'',scope:t.scope||''};
       this.$refs.tagDialog.showModal();

@@ -105,6 +105,321 @@ function sharedAI(){
     ? {endpoint:libraryServer.aiEndpoint, model:libraryServer.aiModel, token:'', shared:true} : null;
 }
 function aiStorageKey(){return libraryServer?.accountId ? key+':member:'+libraryServer.accountId : key}
+
+// Imported paper AI classification: canonical PEP 2019 biology chapters (5 books, 25 chapters),
+// conservative school-year preservation, resilient response parsing, and grouped execution.
+const PAPER_CLASSIFY_GROUP_SIZE = 12;
+const PAPER_GRADE_WHITELIST = ['高一', '高二', '高三', '其他', ''];
+
+function buildBioChapterCatalog(books = typeof biologyBooks !== 'undefined' ? biologyBooks : []) {
+  const catalog = [];
+  for (const [bookTitle, chapters] of books || []) {
+    const book = String(bookTitle || '').trim();
+    const bookShort = book.split(/\s+/)[0] || book;
+    const defaultGrade = /^必修[12]$/.test(bookShort) ? '高一' : /^选择性必修[123]$/.test(bookShort) ? '高二' : '';
+    for (const [idx, chapter] of (chapters || []).entries()) {
+      const [chapterName, ...sections] = chapter || [];
+      if (!chapterName) continue;
+      const chapterNo = idx + 1;
+      catalog.push({
+        book,
+        bookShort,
+        chapterNo,
+        chapterName,
+        scope: `${bookShort} 第${chapterNo}章 ${chapterName}`,
+        sections: sections.filter(Boolean),
+        defaultGrade
+      });
+    }
+  }
+  return catalog;
+}
+
+function formatBioChapterCatalogForAI(catalog = buildBioChapterCatalog()) {
+  return catalog
+    .map(c => `${c.scope}（包含节：${c.sections.join('、')}）`)
+    .join('\n');
+}
+
+function normalizePaperGrade(raw) {
+  if (typeof raw !== 'string') return '';
+  const text = raw.trim();
+  if (!text) return '';
+  if (['高一', '高二', '高三', '其他'].includes(text)) return text;
+  const m = /^高([一二三])年级$/.exec(text);
+  return m ? '高' + m[1] : '';
+}
+
+function normalizePaperScope(raw, catalog = buildBioChapterCatalog()) {
+  if (typeof raw !== 'string') return '';
+  const text = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!text) return '';
+  const compact = text.replace(/\s+/g, '');
+  for (const item of catalog || []) {
+    if (compact === item.scope.replace(/\s+/g, '')) return item.scope;
+  }
+  return text.slice(0, 60).trim();
+}
+
+function titleHasExplicitYear(title) {
+  const s = String(title || '').normalize('NFKC');
+  return /(?:^|[^\d])(?:199\d|20\d{2})(?!\d)/.test(s) ||
+    /(?:^|[^\d])\d{2}\s*[-—–~～/／]\s*\d{2}\s*学年/.test(s);
+}
+
+function isValidSchoolYear(value) {
+  if (typeof value !== 'string') return false;
+  const m = /^(\d{4})-(\d{4})$/.exec(value.trim());
+  return !!m && Number(m[2]) === Number(m[1]) + 1;
+}
+
+function resolvePaperYear({ existingYear = '', aiYear = '', title = '', currentYear = '' } = {}) {
+  const existing = String(existingYear || '').trim();
+  const fallback = existing || String(currentYear || (typeof schoolYear === 'function' ? schoolYear() : '')).trim();
+  const candidate = isValidSchoolYear(aiYear) ? aiYear.trim() : '';
+  if (!titleHasExplicitYear(title)) return fallback;
+  return candidate || fallback;
+}
+
+function plainPaperQuestionText(q) {
+  if (!q) return '';
+  const stem = String(q.stem || '').trim();
+  if (stem && stem !== '图片题') return stem.replace(/\s+/g, ' ');
+  if (typeof document !== 'undefined' && q.contentHtml) {
+    const text = aiQuestionParts(q).text;
+    if (text) return text.replace(/\s+/g, ' ').trim();
+  }
+  const raw = q.body || (q.contentHtml ? String(q.contentHtml).replace(/<[^>]+>/g, ' ') : '');
+  return String(raw)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function summarizePaperQuestionStem(q, maxLen = 60) {
+  const text = plainPaperQuestionText(q);
+  if (!text) return '';
+  return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+}
+
+function buildPaperClassifyContext(paperId, ctx = {}) {
+  const title = typeof ctx.paperLabel === 'function'
+    ? ctx.paperLabel(paperId)
+    : (ctx.aliases?.[paperId] || paperId);
+  const note = String(ctx.paperNotes?.[paperId] || '').trim().slice(0, 200);
+  const rawTag = ctx.paperTags?.[paperId] || {};
+  const current = {
+    year: String(rawTag.year || '').trim(),
+    grade: String(rawTag.grade || '').trim(),
+    scope: String(rawTag.scope || '').trim()
+  };
+  const questions = Array.isArray(ctx.questions) ? ctx.questions : [];
+  const linkedRows = Array.isArray(ctx.linkedRows) ? ctx.linkedRows : [];
+  const getSources = typeof ctx.sourcesOf === 'function'
+    ? q => ctx.sourcesOf(q)
+    : q => [...(q.src || []), ...linkedRows.filter(row => row.target === q.id).flatMap(row => row.q?.src || [])];
+  const fixes = ctx.fixes || {};
+  const getKnowledge = typeof ctx.knowledgeOf === 'function'
+    ? q => ctx.knowledgeOf(q)
+    : q => [...new Set((fixes[q.id]?.knowledge || q.k || []).map(t => typeof topicName === 'function' ? topicName(t) : String(t || '').trim()).filter(Boolean))];
+
+  const matched = [];
+  for (const q of questions) {
+    const srcs = getSources(q) || [];
+    const hit = srcs.find(([pid]) => pid === paperId);
+    if (!hit) continue;
+    const no = typeof paperQuestionNoFor === 'function' ? paperQuestionNoFor(srcs, paperId) : hit[1];
+    matched.push({ q, no });
+  }
+  matched.sort((a, b) => {
+    if (typeof comparePaperQuestionNo === 'function') return comparePaperQuestionNo(a.no, b.no);
+    const na = Number(String(a.no ?? '').match(/\d+/)?.[0] || Infinity);
+    const nb = Number(String(b.no ?? '').match(/\d+/)?.[0] || Infinity);
+    return na !== nb ? na - nb : String(a.no ?? '').localeCompare(String(b.no ?? ''), 'zh-CN');
+  });
+
+  const freq = new Map();
+  for (const { q } of matched) {
+    for (const tag of getKnowledge(q) || []) {
+      if (!tag) continue;
+      freq.set(tag, (freq.get(tag) || 0) + 1);
+    }
+  }
+  const topKnowledge = [...freq.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([tag]) => tag);
+
+  const sampleStems = matched
+    .map(({ q }) => summarizePaperQuestionStem(q, 60))
+    .filter(Boolean)
+    .slice(0, 3);
+
+  return {
+    id: paperId,
+    title: String(title || paperId),
+    note,
+    current,
+    questionCount: matched.length,
+    topKnowledge,
+    sampleStems
+  };
+}
+
+function buildPaperClassifyPrompt(items, catalog = buildBioChapterCatalog(), currentYear = typeof schoolYear === 'function' ? schoolYear() : '') {
+  const payload = items.map(it => {
+    const row = { id: it.id, 卷名: it.title };
+    if (it.note) row.说明 = it.note;
+    if (it.current?.year || it.current?.grade || it.current?.scope) row.当前分类 = it.current;
+    if (it.topKnowledge?.length) row.高频知识点 = it.topKnowledge;
+    if (it.sampleStems?.length) row.题干摘要 = it.sampleStems;
+    return row;
+  });
+  return [
+    '请为以下高中生物已导入试卷分类，每份试卷给出 学年(year)、年级(grade)、教材范围(scope)。',
+    '必须严格遵守以下口径：',
+    '1. 范围(scope)统一标到「册别 + 章」：',
+    '   - 凡单章试卷（含课时卷、微专题、单节卷，例如《第1课时 细胞周期和高等植物细胞的有丝分裂》《第2节 细胞的分化》），一律归到下方标准目录中对应的「册别 + 第X章 + 章名」（例如「必修1 第6章 细胞的生命历程」），不要细到节或课时，必须照抄下方标准写法。',
+    '   - 跨多章、期中、期末、全册或综合卷，输出简洁规范范围（例如「必修1 第1-3章」「必修1 全册」「高中生物 综合复习」）。',
+    '   - 实在无法判断时留空字符串 ""。',
+    '2. 年级(grade)只能填 "高一"、"高二"、"高三"、"其他" 之一：',
+    '   - 若卷名或说明明确写了年级，以明确年级为准；',
+    '   - 否则按常规高中生物教学进度默认判断：必修1 / 必修2 → 高一，选择性必修1 / 2 / 3 → 高二，综合复习 / 模拟 / 高考真题 → 高三，确实无法判断 → 其他。',
+    '3. 学年(year)格式必须严格为 YYYY-YYYY（如 ' + (currentYear || '2026-2027') + '），当前学年为 ' + (currentYear || '2026-2027') + '：',
+    '   - 若该试卷当前分类已有学年，除非卷名明确写出其他学年或年份（如 2024-2025、2025年秋），否则必须原样保留当前学年；',
+    '   - 若原学年为空且卷名未写年份，填当前学年 ' + (currentYear || '2026-2027') + '；',
+    '   - 若卷名明确写了年份（9-12月秋学期为当年-次年，1-8月春学期为前年-当年），按卷名填写对应学年。',
+    '4. 每条结果的 id 必须与下方输入列表中的 id 完全一致，不要遗漏也不要编造新的 id。',
+    '5. 只返回 JSON 数组，不要输出任何额外说明文字。格式：[{"id":"原样id","year":"2026-2027","grade":"高一","scope":"必修1 第6章 细胞的生命历程"}]',
+    '',
+    '人教版高中生物 5 册 25 章标准目录（权威依据）：',
+    formatBioChapterCatalogForAI(catalog),
+    '',
+    '待分类试卷列表：',
+    JSON.stringify(payload)
+  ].join('\n');
+}
+
+function findBalancedJson(text, openChar, closeChar) {
+  for (let start = text.indexOf(openChar); start >= 0; start = text.indexOf(openChar, start + 1)) {
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') { inString = true; continue; }
+      if (ch === openChar) depth++;
+      else if (ch === closeChar) {
+        depth--;
+        if (depth === 0) {
+          try { return JSON.parse(text.slice(start, i + 1)); }
+          catch { break; }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractJsonPayload(reply) {
+  const text = String(reply || '').trim();
+  if (!text) throw Error('AI 未返回有效内容，请重试');
+  try { return JSON.parse(text); } catch {}
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = m[1].trim();
+    if (!inner) continue;
+    try { return JSON.parse(inner); } catch {}
+    const arr = findBalancedJson(inner, '[', ']');
+    if (arr !== null) return arr;
+    const obj = findBalancedJson(inner, '{', '}');
+    if (obj !== null) return obj;
+  }
+  const arr = findBalancedJson(text, '[', ']');
+  if (arr !== null) return arr;
+  const obj = findBalancedJson(text, '{', '}');
+  if (obj !== null) return obj;
+  throw Error('未能读懂 AI 返回的结果，请重试');
+}
+
+function parsePaperClassifyReply(reply, expectedItems, options = {}) {
+  const catalog = options.catalog || buildBioChapterCatalog();
+  const currentYear = options.currentYear || (typeof schoolYear === 'function' ? schoolYear() : '');
+  const parsed = extractJsonPayload(reply);
+  let rawList = null;
+  if (Array.isArray(parsed)) rawList = parsed;
+  else if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed.items)) rawList = parsed.items;
+    else if (Array.isArray(parsed.papers)) rawList = parsed.papers;
+    else if (Array.isArray(parsed.results)) rawList = parsed.results;
+    else if (Array.isArray(parsed.data)) rawList = parsed.data;
+    else if (typeof parsed.id === 'string') rawList = [parsed];
+  }
+  if (!Array.isArray(rawList)) throw Error('未能读懂 AI 返回的结果，请重试');
+
+  const expectedById = new Map((expectedItems || []).map(it => [it.id, it]));
+  const results = new Map();
+  const ignoredIds = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawId = typeof entry.id === 'string' ? entry.id : '';
+    const id = expectedById.has(rawId) ? rawId : rawId.trim();
+    if (!id || !expectedById.has(id)) {
+      ignoredIds.push(rawId);
+      continue;
+    }
+    if (results.has(id)) continue;
+    const expected = expectedById.get(id);
+    const year = resolvePaperYear({
+      existingYear: expected.current?.year || '',
+      aiYear: entry.year,
+      title: expected.title,
+      currentYear
+    });
+    const grade = normalizePaperGrade(entry.grade);
+    const scope = normalizePaperScope(entry.scope, catalog);
+    results.set(id, { id, year, grade, scope });
+  }
+  return { results, ignoredIds };
+}
+
+function splitPaperClassifyGroups(items, groupSize = PAPER_CLASSIFY_GROUP_SIZE) {
+  const size = Math.max(1, Math.floor(Number(groupSize) || PAPER_CLASSIFY_GROUP_SIZE));
+  const list = Array.isArray(items) ? items : [];
+  const groups = [];
+  for (let i = 0; i < list.length; i += size) groups.push(list.slice(i, i + size));
+  return groups;
+}
+
+function friendlyPaperClassifyError(error) {
+  if (!error) return '识别失败，请稍后重试';
+  if (error instanceof SyntaxError) return '未能读懂 AI 返回的结果，请重试';
+  const msg = String(error.message || '').trim();
+  if (!msg) return '识别失败，请稍后重试';
+  if (/请求超时|TimeoutError|AbortError/i.test(msg)) return '请求超时，请稍后重试';
+  if (/连接失败/.test(msg)) return '无法连接 AI 服务，请检查网络和 AI 设置';
+  if (/服务返回 401/.test(msg)) return 'AI 密钥无效或已过期，请检查 AI 设置';
+  if (/服务返回 403/.test(msg)) return '当前 AI 账号没有访问权限，请检查 AI 设置';
+  if (/服务返回 404/.test(msg)) return 'AI 地址或模型名称不正确，请检查 AI 设置';
+  if (/服务返回 429/.test(msg)) return 'AI 请求过于频繁或额度不足，请稍后重试';
+  if (/服务返回 50[234]/.test(msg)) return 'AI 服务暂时繁忙，请稍后重试';
+  if (/服务返回 \d+/.test(msg)) return 'AI 服务暂时不可用，请稍后重试';
+  if (/未能读懂|未返回有效内容/.test(msg)) return msg;
+  return '识别失败，请稍后重试';
+}
+
+function formatPaperTagSummary(tags) {
+  if (!tags) return '未分类';
+  const parts = [tags.year, tags.grade, (tags.scope || '').trim()].filter(Boolean);
+  return parts.length ? parts.join(' · ') : '未分类';
+}
+
 const questionAI = {
   data() {
     let profile = {}, token = '';
@@ -121,11 +436,30 @@ const questionAI = {
       aiSharedModel:libraryServer?.aiModel||'', aiSharedReady:!!libraryServer?.aiShared, aiSharedKey:'', aiSharedNotice:'', aiSharedBusy:false,
       aiAddress:profile.endpoint || '', aiModel:profile.model || '', aiKey:token,
       aiNotice:'', aiKeyShown:false, aiTesting:false, aiDraftToken:0, aiBusy:false, aiDraftNotice:'', aiTagState:{},
-      teachingDraft:'', teachingEditing:false, teachingBusy:false, teachingNotice:'', teachingToken:0
+      teachingDraft:'', teachingEditing:false, teachingBusy:false, teachingNotice:'', teachingToken:0,
+      bioChapterScopes: buildBioChapterCatalog().map(c => c.scope),
+      paperAiPoolIds: [], paperAiMode: 'missing', paperAiSource: 'papers', paperAiRows: [],
+      paperAiBusy: false, paperAiRun: 0, paperAiProgress: '', paperAiSummary: '',
+      tagAiBusy: false, tagAiNotice: '', tagAiRun: 0
     };
   },
   computed:{
-    aiReady() { return !!(this.aiConnection.endpoint && this.aiConnection.model && (this.aiConnection.token || this.aiConnection.shared || this.aiConnection.noKey)); }
+    aiReady() { return !!(this.aiConnection.endpoint && this.aiConnection.model && (this.aiConnection.token || this.aiConnection.shared || this.aiConnection.noKey)); },
+    manageableLivePapers() { return (this.livePapers || []).filter(id => this.canManagePaper(id)); },
+    filteredManageablePapers() {
+      const seen = new Set(), ids = [];
+      for (const group of this.paperGroups || []) {
+        for (const id of group.list || []) {
+          if (!seen.has(id) && this.canManagePaper(id)) { seen.add(id); ids.push(id); }
+        }
+      }
+      return ids;
+    },
+    paperAiMissingIds() { return this.paperAiPoolIds.filter(id => this.isPaperMissingClassify(id)); },
+    paperAiSelectedCount() { return this.paperAiRows.filter(r => r.selected).length; },
+    paperAiChangedCount() { return this.paperAiRows.filter(r => r.status === 'done' && this.paperClassifyRowChanged(r)).length; },
+    paperAiFailedCount() { return this.paperAiRows.filter(r => r.status === 'error').length; },
+    paperAiDoneCount() { return this.paperAiRows.filter(r => r.status === 'done').length; }
   },
   methods:{
     aiFormConnection() {
@@ -290,6 +624,320 @@ const questionAI = {
         this.notify('已复制讲评要点');
       } catch {
         this.notify('复制失败，请手动选中复制');
+      }
+    },
+    isPaperMissingClassify(id) {
+      const t = this.paperTags?.[id] || {};
+      return !String(t.grade || '').trim() || !String(t.scope || '').trim();
+    },
+    paperClassifyRowChanged(row) {
+      if (!row) return false;
+      const a = row.before || { year: '', grade: '', scope: '' };
+      return (a.year || '').trim() !== (row.year || '').trim() ||
+        (a.grade || '').trim() !== (row.grade || '').trim() ||
+        (a.scope || '').trim() !== (row.scope || '').trim();
+    },
+    formatPaperTagSummary,
+    buildPaperContext(id) {
+      return buildPaperClassifyContext(id, {
+        paperLabel: pid => this.paperLabel(pid),
+        paperNotes: this.paperNotes,
+        paperTags: this.paperTags,
+        questions: this.liveQuestions || this.formalQuestions || this.qs || [],
+        linkedRows: this.linkedRows || [],
+        sourcesOf: q => this.sourcesOf(q),
+        knowledgeOf: q => this.knowledgeOf(q),
+        fixes: this.fixes
+      });
+    },
+    promptConfigureAI() {
+      const tip = '请先配置 AI 或确认共用 AI 已启用';
+      this.aiNotice = tip;
+      this.notify?.(tip);
+      this.$refs?.intakeAI?.showModal?.();
+      return false;
+    },
+    openPaperClassify(customIds = null, options = {}) {
+      if (!this.aiReady) return this.promptConfigureAI();
+      let pool;
+      if (Array.isArray(customIds)) {
+        const seen = new Set();
+        pool = [];
+        for (const id of customIds) {
+          if (id && !seen.has(id) && this.canManagePaper(id)) { seen.add(id); pool.push(id); }
+        }
+      } else {
+        pool = this.filteredManageablePapers;
+      }
+      if (!pool.length) {
+        this.notify?.('当前列表里没有你可以分类的试卷');
+        return false;
+      }
+      this.paperAiRun++;
+      this.paperAiBusy = false;
+      this.paperAiPoolIds = pool;
+      this.paperAiSource = options.source || 'papers';
+      const missingCount = pool.filter(id => this.isPaperMissingClassify(id)).length;
+      this.paperAiMode = options.mode || (this.paperAiSource === 'batch' ? 'all' : (missingCount > 0 ? 'missing' : 'all'));
+      this.rebuildPaperClassifyRows();
+      this.paperAiProgress = '';
+      this.paperAiSummary = '';
+      this.$refs?.paperClassifyDialog?.showModal?.();
+      if (options.autoStart) void this.runPaperClassify();
+      return true;
+    },
+    openBatchPaperClassify() {
+      if (this.batchBusy) return false;
+      const ids = typeof this.collectBatchTagTargets === 'function' ? this.collectBatchTagTargets() : (this.batchTagTargets || []);
+      if (!ids.length) return false;
+      return this.openPaperClassify(ids, { source: 'batch', autoStart: true });
+    },
+    rebuildPaperClassifyRows() {
+      const ids = this.paperAiMode === 'missing' ? this.paperAiMissingIds : this.paperAiPoolIds;
+      this.paperAiRows = ids.filter(id => this.canManagePaper(id)).map(id => {
+        const t = this.paperTags?.[id] || {};
+        const before = {
+          year: String(t.year || '').trim(),
+          grade: String(t.grade || '').trim(),
+          scope: String(t.scope || '').trim()
+        };
+        return {
+          id,
+          title: this.paperLabel(id),
+          before,
+          year: before.year,
+          grade: before.grade,
+          scope: before.scope,
+          status: 'idle',
+          error: '',
+          selected: false
+        };
+      });
+    },
+    switchPaperClassifyMode(mode) {
+      if (this.paperAiBusy || !['missing', 'all'].includes(mode)) return;
+      if (mode === 'missing' && !this.paperAiMissingIds.length) return;
+      this.paperAiMode = mode;
+      this.rebuildPaperClassifyRows();
+      this.paperAiProgress = '';
+      this.paperAiSummary = '';
+    },
+    onPaperClassifyRowEdit(row) {
+      if (!row || this.paperAiBusy || row.status === 'working') return;
+      row.selected = this.paperClassifyRowChanged(row);
+    },
+    selectChangedPaperClassify() {
+      if (this.paperAiBusy) return;
+      for (const row of this.paperAiRows) {
+        row.selected = row.status !== 'working' && this.paperClassifyRowChanged(row);
+      }
+    },
+    clearPaperClassifySelection() {
+      if (this.paperAiBusy) return;
+      for (const row of this.paperAiRows) row.selected = false;
+    },
+    stopPaperClassify(silent = false) {
+      const wasBusy = this.paperAiBusy;
+      this.paperAiRun++;
+      this.paperAiBusy = false;
+      for (const row of this.paperAiRows) {
+        if (row.status === 'working') row.status = 'idle';
+      }
+      if (wasBusy && !silent) {
+        const doneCount = this.paperAiDoneCount;
+        this.paperAiProgress = '';
+        this.paperAiSummary = doneCount
+          ? '已停止识别，已保留前面识别好的 ' + doneCount + ' 份结果。'
+          : '已停止识别。';
+      }
+    },
+    onClosePaperClassify() {
+      this.stopPaperClassify(true);
+    },
+    async runPaperClassify(options = {}) {
+      const retryFailedOnly = !!options.retryFailedOnly;
+      if (this.paperAiBusy) return;
+      if (!this.aiReady) { this.promptConfigureAI(); return; }
+      if (!retryFailedOnly && !this.paperAiRows.length) this.rebuildPaperClassifyRows();
+      const targetRows = (retryFailedOnly
+        ? this.paperAiRows.filter(r => r.status === 'error')
+        : this.paperAiRows).filter(r => this.canManagePaper(r.id));
+      if (!targetRows.length) {
+        this.paperAiSummary = retryFailedOnly ? '没有失败的试卷需要重试。' : '当前范围内没有需要识别的试卷。';
+        return;
+      }
+      const run = ++this.paperAiRun;
+      const connection = this.aiConnection;
+      const catalog = buildBioChapterCatalog();
+      const currentYear = typeof schoolYear === 'function' ? schoolYear() : '';
+      this.paperAiBusy = true;
+      this.paperAiSummary = '';
+      if (typeof this.ensureQuestions === 'function' && (this.briefRecords || (typeof dataset !== 'undefined' && dataset?.questionsUrl))) {
+        this.paperAiProgress = '正在读取试卷题目信息…';
+        try { await this.ensureQuestions(); } catch {}
+        if (run !== this.paperAiRun) return;
+      }
+      for (const row of targetRows) {
+        row.year = row.before.year;
+        row.grade = row.before.grade;
+        row.scope = row.before.scope;
+        row.status = 'idle';
+        row.error = '';
+        row.selected = false;
+      }
+      const groups = splitPaperClassifyGroups(targetRows, PAPER_CLASSIFY_GROUP_SIZE);
+      const total = targetRows.length;
+      let offset = 0;
+      for (let gi = 0; gi < groups.length; gi++) {
+        if (run !== this.paperAiRun) return;
+        const group = groups[gi];
+        const startNo = offset + 1, endNo = offset + group.length;
+        const rangeText = startNo === endNo ? '第 ' + startNo + ' 份' : '第 ' + startNo + '–' + endNo + ' 份';
+        this.paperAiProgress = 'AI 正在识别' + rangeText + '（共 ' + total + ' 份）…';
+        for (const row of group) { row.status = 'working'; row.error = ''; }
+        const items = group.map(r => this.buildPaperContext(r.id));
+        const prompt = buildPaperClassifyPrompt(items, catalog, currentYear);
+        try {
+          const reply = await requestQuestionAI(connection, prompt);
+          if (run !== this.paperAiRun) return;
+          const { results } = parsePaperClassifyReply(reply, items, { currentYear, catalog });
+          for (const row of group) {
+            const res = results.get(row.id);
+            if (!res) {
+              row.status = 'error';
+              row.error = 'AI 未返回这份试卷的分类结果，请重试或手动填写';
+              row.selected = false;
+            } else if (!res.grade && !res.scope) {
+              row.year = res.year;
+              row.grade = '';
+              row.scope = '';
+              row.status = 'error';
+              row.error = '未能判断年级和范围，请手动填写或重试';
+              row.selected = false;
+            } else {
+              row.year = res.year;
+              row.grade = res.grade;
+              row.scope = res.scope;
+              row.status = 'done';
+              row.error = '';
+              row.selected = this.paperClassifyRowChanged(row);
+            }
+          }
+        } catch (error) {
+          if (run !== this.paperAiRun) return;
+          const reason = friendlyPaperClassifyError(error);
+          for (const row of group) {
+            row.status = 'error';
+            row.error = reason;
+            row.selected = false;
+          }
+          if (/连接失败|服务返回 (401|403|404|429)/.test(error?.message || '')) {
+            for (const restGroup of groups.slice(gi + 1)) {
+              for (const row of restGroup) {
+                row.status = 'error';
+                row.error = reason;
+                row.selected = false;
+              }
+            }
+            break;
+          }
+        }
+        offset += group.length;
+      }
+      if (run !== this.paperAiRun) return;
+      this.paperAiBusy = false;
+      this.paperAiProgress = '';
+      const doneCount = this.paperAiDoneCount;
+      const changedCount = this.paperAiChangedCount;
+      const failedCount = this.paperAiFailedCount;
+      this.paperAiSummary = '识别完成：' + doneCount + ' 份成功' +
+        (doneCount ? (changedCount ? '（' + changedCount + ' 份有建议修改）' : '（当前分类均已准确）') : '') +
+        (failedCount ? '，' + failedCount + ' 份失败，可重试失败项或手动补充' : '') + '。';
+    },
+    savePaperClassifyResults() {
+      if (this.paperAiBusy) return false;
+      const picked = this.paperAiRows.filter(r => r.selected && this.canManagePaper(r.id));
+      if (!picked.length) {
+        this.notify?.('没有可保存的已选试卷分类');
+        return false;
+      }
+      const catalog = buildBioChapterCatalog();
+      const snapshot = picked.map(r => [
+        r.id,
+        Object.hasOwn(this.paperTags, r.id),
+        this.paperTags[r.id] ? { ...this.paperTags[r.id] } : undefined
+      ]);
+      const prevBatchNotice = this.batchTagNotice;
+      for (const row of picked) {
+        const rawYear = String(row.year || '').trim();
+        const year = !rawYear ? '' : (isValidSchoolYear(rawYear) ? rawYear : (row.before?.year || ''));
+        const grade = normalizePaperGrade(row.grade);
+        const scope = normalizePaperScope(row.scope, catalog);
+        const next = this.cleanTags({ year, grade, scope });
+        if (next) this.paperTags[row.id] = next;
+        else delete this.paperTags[row.id];
+      }
+      const undo = () => {
+        for (const [id, had, old] of snapshot) {
+          if (had) this.paperTags[id] = old;
+          else delete this.paperTags[id];
+        }
+        this.batchTagNotice = prevBatchNotice;
+      };
+      if (!this.persist(undo)) return false;
+      const msg = '已保存 ' + picked.length + ' 份试卷的新分类';
+      if (this.paperAiSource === 'batch') this.batchTagNotice = msg;
+      this.$refs?.paperClassifyDialog?.close?.();
+      this.notify?.(msg);
+      return true;
+    },
+    cancelTagAiClassify() {
+      this.tagAiRun++;
+      this.tagAiBusy = false;
+      this.tagAiNotice = '';
+    },
+    async classifySinglePaperTag() {
+      if (this.tagAiBusy || !this.tagId) return false;
+      if (!this.canManagePaper(this.tagId)) {
+        this.tagAiNotice = '这份试卷不是你导入的，无法修改分类。';
+        return false;
+      }
+      if (!this.aiReady) {
+        this.tagAiNotice = '请先配置 AI 或确认共用 AI 已启用';
+        this.promptConfigureAI();
+        return false;
+      }
+      const paperId = this.tagId;
+      const run = ++this.tagAiRun;
+      const connection = this.aiConnection;
+      const catalog = buildBioChapterCatalog();
+      const currentYear = typeof schoolYear === 'function' ? schoolYear() : '';
+      this.tagAiBusy = true;
+      this.tagAiNotice = 'AI 正在识别这份试卷的分类…';
+      try {
+        if (typeof this.ensureQuestions === 'function' && (this.briefRecords || (typeof dataset !== 'undefined' && dataset?.questionsUrl))) {
+          try { await this.ensureQuestions(); } catch {}
+          if (run !== this.tagAiRun || this.tagId !== paperId) return false;
+        }
+        const item = this.buildPaperContext(paperId);
+        const prompt = buildPaperClassifyPrompt([item], catalog, currentYear);
+        const reply = await requestQuestionAI(connection, prompt);
+        if (run !== this.tagAiRun || this.tagId !== paperId) return false;
+        const { results } = parsePaperClassifyReply(reply, [item], { currentYear, catalog });
+        const res = results.get(paperId);
+        if (!res || (!res.grade && !res.scope)) {
+          this.tagAiNotice = '未能判断年级和范围，请手动填写或重试。';
+          return false;
+        }
+        this.tagDraft = { year: res.year, grade: res.grade, scope: res.scope };
+        this.tagAiNotice = '已填入 AI 建议，核对无误后点「保存分类」生效。';
+        return true;
+      } catch (error) {
+        if (run !== this.tagAiRun || this.tagId !== paperId) return false;
+        this.tagAiNotice = friendlyPaperClassifyError(error);
+        return false;
+      } finally {
+        if (run === this.tagAiRun) this.tagAiBusy = false;
       }
     }
   }
