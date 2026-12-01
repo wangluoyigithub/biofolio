@@ -625,6 +625,8 @@ button.quiet-danger:hover{background:var(--danger-soft);color:var(--red)}
 .tag-grid{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:0}
 .tag-grid select{width:100%;color:var(--fg);font-size:var(--text-base)}
 .tag-grid .tag-note{grid-column:1/-1;color:var(--mut)}
+.batch-tag-apply{margin:-4px 0 var(--sp-4);gap:10px}
+.batch-tag-notice{color:var(--accent);font-size:var(--text-sm)}
 .paper-filters{gap:var(--sp-3);flex-wrap:wrap;align-items:center;margin:0 0 var(--sp-4);color:var(--mut);font-size:var(--text-sm)}
 .paper-group h2{margin:var(--sp-3) 0 var(--sp-2);font-size:var(--text-md)}
 .paper-group h2 small{font-weight:400;color:var(--mut)}

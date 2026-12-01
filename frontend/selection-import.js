@@ -350,8 +350,9 @@ async function fileDigest(bytes) {
 function schoolYear(date=new Date()){const y=date.getFullYear()-(date.getMonth()<8?1:0);return y+'-'+(y+1)}
 const paperGrades=['高一','高二','高三','其他'];
 const paperImports={
-  data(){return {reviewablePapers:{},paperKinds:{},paperDrafts:{},draftVersion:0,startBrief:currentPage()==='首页',briefRecords:false,photoPages:[],viewPhotos:[],showSolution:false,showDropzone:false,paperNotes:saved.paperNotes||{},paperTags:saved.paperTags||{},paperGrades,importYear:schoolYear(),importGrade:'',importScope:'',tagId:'',tagDraft:{year:'',grade:'',scope:''},paperYear:'',paperGrade:'',noteId:"",noteDraft:"",viewPaperId:"",viewFilename:"",originalUrl:"",viewMessage:"",wordPage:"",pdfPage:false,viewToken:0,aliases:saved.aliases||{},renameId:'',renameText:'',importName:'',importOrigin:'',original:null,solution:null,importRows:[],pick:[],draftBusy:false,draftRun:0,draftNotice:'',batchFiles:[],batchBusy:false,dragDepth:0,importId:'',resumedImport:false,busyImport:false,importMsg:'',readyImport:false,duplicateId:'',photo:null,singlePaper:'',singleNo:'',singleError:''}},
+  data(){return {reviewablePapers:{},paperKinds:{},paperDrafts:{},draftVersion:0,startBrief:currentPage()==='首页',briefRecords:false,photoPages:[],viewPhotos:[],showSolution:false,showDropzone:false,paperNotes:saved.paperNotes||{},paperTags:saved.paperTags||{},paperGrades,importYear:schoolYear(),importGrade:'',importScope:'',batchTagNotice:'',tagId:'',tagDraft:{year:'',grade:'',scope:''},paperYear:'',paperGrade:'',noteId:"",noteDraft:"",viewPaperId:"",viewFilename:"",originalUrl:"",viewMessage:"",wordPage:"",pdfPage:false,viewToken:0,aliases:saved.aliases||{},renameId:'',renameText:'',importName:'',importOrigin:'',original:null,solution:null,importRows:[],pick:[],draftBusy:false,draftRun:0,draftNotice:'',batchFiles:[],batchBusy:false,dragDepth:0,importId:'',resumedImport:false,busyImport:false,importMsg:'',readyImport:false,duplicateId:'',photo:null,singlePaper:'',singleNo:'',singleError:''}},
   computed:{
+    batchTagTargets(){return this.collectBatchTagTargets()},
     // Recent school years plus any year already used, newest first.
     yearChoices(){
       const now=Number(schoolYear().slice(0,4)),years=new Set();
@@ -501,6 +502,40 @@ const paperImports={
       this.pick=this.importRows.filter(r=>!r.stored&&solutionReady(r)&&(name===null||(r.section||'其他题目')===name)).map(r=>r.n);
     },
     resetImport(){this.draftRun++;this.draftBusy=false;this.draftNotice='';this.previewNumber=null;this.releasePages();Object.assign(this,{original:null,solution:null,showSolution:false,showDropzone:false,importName:'',importOrigin:'',importId:'',resumedImport:false,importRows:[],pick:[],importMsg:'',readyImport:false,duplicateId:''})},
+    resetImportTags(){this.importYear=schoolYear();this.importGrade='';this.importScope='';this.batchTagNotice=''},
+    collectBatchTagTargets(){
+      const seen=new Set(),ids=[];
+      for(const item of this.batchFiles||[]){
+        if(item.status==='已添加' && item.paperId && !seen.has(item.paperId) && this.canManagePaper(item.paperId)){
+          seen.add(item.paperId);ids.push(item.paperId);
+        }
+      }
+      return ids;
+    },
+    applyBatchPaperTags(){
+      if(this.batchBusy)return false;
+      const ids=this.collectBatchTagTargets();
+      if(!ids.length)return false;
+      const next=this.cleanTags({year:this.importYear,grade:this.importGrade,scope:this.importScope});
+      const prev=ids.map(id=>[id,Object.hasOwn(this.paperTags,id),this.paperTags[id]]);
+      const prevNotice=this.batchTagNotice;
+      for(const id of ids){
+        if(next)this.paperTags[id]={...next};
+        else delete this.paperTags[id];
+      }
+      const undo=()=>{
+        for(const [id,had,old] of prev){
+          if(had)this.paperTags[id]=old;
+          else delete this.paperTags[id];
+        }
+        this.batchTagNotice=prevNotice;
+      };
+      if(!this.persist(undo))return false;
+      const msg=(next?'已更新刚导入的 ':'已清空刚导入的 ')+ids.length+' 份试卷分类';
+      this.batchTagNotice=msg;
+      this.notify(msg);
+      return true;
+    },
     releasePages(){
       for (const page of this.photoPages) URL.revokeObjectURL(page.url);
       this.photoPages=[];
@@ -559,17 +594,17 @@ const paperImports={
       if(this.batchBusy)return;
       const bad=files.filter(f=>!/\.(docx|pdf)$/i.test(f.name));
       if(bad.length){this.importMsg='批量添加只支持 Word 和 PDF：'+bad.map(f=>f.name).join('、');return}
-      this.resetImport();
+      this.resetImport();this.batchTagNotice='';
       for(const file of files){
         const key=file.name+':'+file.size+':'+file.lastModified;
         if(!this.batchFiles.some(b=>b.key===key))this.batchFiles.push({key,file,name:file.name.replace(/\.[^.]+$/,''),status:'待添加',note:'',paperId:''});
       }
     },
-    removeBatch(item){if(!this.batchBusy)this.batchFiles=this.batchFiles.filter(b=>b!==item)},
-    clearBatch(){if(!this.batchBusy){this.batchFiles=[];this.resetImport()}},
+    removeBatch(item){if(!this.batchBusy){this.batchFiles=this.batchFiles.filter(b=>b!==item);this.batchTagNotice=''}},
+    clearBatch(){if(!this.batchBusy){this.batchFiles=[];this.resetImport();this.resetImportTags()}},
     async runBatch(){
       if(this.batchBusy)return;
-      this.batchBusy=true;
+      this.batchBusy=true;this.batchTagNotice='';
       try{
         for(const item of this.batchFiles){
           if(['已添加','已导入过'].includes(item.status))continue;
@@ -698,7 +733,7 @@ const paperImports={
         await this.ensureOriginal();
         await this.writeReviewDraft();
         this.importMsg='个人核题草稿已保存。';this.notify(this.importMsg);
-        if(leave)this.go('已导入试卷');
+        if(leave){this.resetImportTags();this.go('已导入试卷')}
       }catch(error){this.importMsg=error.message;this.notify(error.message)}
       finally{this.busyImport=false}
     },
@@ -715,6 +750,7 @@ const paperImports={
         await this.ensureOriginal();
         const id=this.importId;
         this.resetImport();
+        this.resetImportTags();
         location.hash='cut/'+encodeURIComponent(id);
       }catch(e){this.importMsg='保存原卷失败：'+e.message}
       finally{this.busyImport=false}
@@ -751,6 +787,7 @@ const paperImports={
         await this.ensureOriginal();
         for(const row of selected)await this.storeImportRow(row);
         if(this.importRows.some(row=>!row.stored))await this.writeReviewDraft();
+        this.resetImportTags();
         this.go('已导入试卷');this.notify('原卷和已确认的题目已保存');
       }catch(e){this.importMsg='导入未完成：'+e.message}finally{this.busyImport=false}
     },
