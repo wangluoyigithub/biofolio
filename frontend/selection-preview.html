@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>生物题册</title><meta name="color-scheme" content="light dark"><meta name="theme-color" media="(prefers-color-scheme: light)" content="#eceee6"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171c19"><meta name="application-name" content="生物题册 v0.10.3"><meta name="apple-mobile-web-app-title" content="生物题册"><link rel="icon" type="image/svg+xml" href="icons/biofolio.svg"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>生物题册</title><meta name="color-scheme" content="light dark"><meta name="theme-color" media="(prefers-color-scheme: light)" content="#eceee6"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171c19"><meta name="application-name" content="生物题册 v0.10.4"><meta name="apple-mobile-web-app-title" content="生物题册"><link rel="icon" type="image/svg+xml" href="icons/biofolio.svg"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <script>/* 外观：默认跟随系统，也可按时间（7:00–19:00 浅色）或固定浅色/深色；只存在本机。 */
 (function(){function mode(){try{return localStorage.getItem('biofolio-theme')||'system'}catch(e){return 'system'}}
 function apply(){var m=mode(),h=new Date().getHours(),t=m==='time'?(h>=7&&h<19?'light':'dark'):m==='system'?'':m,r=document.documentElement;if(t)r.setAttribute('data-theme',t);else r.removeAttribute('data-theme')}
@@ -496,7 +496,9 @@ aside .topic-name{padding:5px 4px;line-height:1.4;margin:1px 0;min-width:0}
 <button :disabled="gradeBusy || !gradeSnapshot" @click="suggestMarks">{{gradeBusy?'正在重算…':gradeFeedback.trim()?'按我的意见重算':'重新生成'}}</button></div></section><p role="status">{{gradeError}}</p>
 <div class="row"><button type="button" @click="closeGradeTab()">返回修改</button><button class="primary" @click="finishGrading">{{gradeEdition?'确认另存评分版':'确认保存，进入导出'}}</button></div></section></div>
 </div>
-</template></main>
+</template>
+<footer class="site-foot" role="contentinfo"><p>生物题库 · 版本 v0.10.4 · 2026-12-03</p></footer>
+</main>
 <section v-if="basketDocked && ['选题','组卷'].includes(page)" role="complementary" class="basket docked-basket" aria-label="试题篮"><header class="basket-head bar"><div class="row"><h2>试题篮</h2><span class="basket-count">{{bag.length}} 道</span></div><div class="row"><button v-if="bag.length" type="button" class="link danger-text" @click="clearBasket">清空</button><button type="button" class="close-x" aria-label="收起试题篮" title="收起" @click="basketDocked=false">×</button></div></header>
 <div class="basket-list"><p v-if="!chosen.length" class="empty"><strong>试题篮是空的</strong>在题库里点题目下方的「加入试题篮」，选好的题会出现在这里。<button v-if="page!=='选题'" class="primary" @click="library()">去题库选题</button></p>
 <article v-for="(q,i) in chosen" :key="q.id" class="basket-item">

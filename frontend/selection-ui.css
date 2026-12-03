@@ -29,6 +29,8 @@ svg { flex: none; }
 .nav-group:first-child { margin-top: 0; }
 .side-signature { margin: auto 10px 0; border-top: 1px solid var(--line); padding-top: 12px; font-size:var(--text-xs); color: var(--mut); }
 .side-signature span { margin-left: 8px; }
+.site-foot { margin-top: 44px; padding: 16px 0 4px; border-top: 1px solid var(--line); color: var(--mut); text-align: center; }
+.site-foot p { margin: 0; font-size: var(--text-sm); line-height: 1.6; }
 .tabbar, .directory-toggle, .grade-mobile-tabs { display: none; }
 main { min-width: 0; max-width: 1420px; padding: clamp(20px,3vw,42px) clamp(16px,3.1vw,46px) 64px; }
 #library-warning:empty { display: none; }
