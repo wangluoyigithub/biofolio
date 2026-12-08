@@ -1880,6 +1880,7 @@ async function buildEditionPrintHtml(edition, items, mode) {
 <title>${escapeDoc(edition.name || '生物试卷')}</title>
 <style>
 @page { size: A4; margin: 16mm 18mm; }
+${mode === 'student' ? `@page :right { @top-center { content: "班级：__________　姓名：__________　学号：__________"; font: 9pt/1.3 "Songti SC", "SimSun", "Noto Serif CJK SC", serif; color: #333; vertical-align: bottom; padding-bottom: 2mm; } }` : ''}
 * { box-sizing: border-box; }
 body { margin: 0; color: #111; background: #fff; font: 10.5pt/1.65 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Roman", serif; }
 .paper-head { text-align: center; margin-bottom: 14pt; padding-bottom: 8pt; border-bottom: 1pt solid #bbb; }
