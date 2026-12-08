@@ -1875,12 +1875,7 @@ async function buildEditionPrintHtml(edition, items, mode) {
     }
   }
 
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
-<title>${escapeDoc(edition.name || '生物试卷')}</title>
-<style>
-@page { size: A4; margin: 16mm 18mm; }
-${mode === 'student' ? `@page :right { @top-center { content: "班级：__________　姓名：__________　学号：__________"; font: 9pt/1.3 "Songti SC", "SimSun", "Noto Serif CJK SC", serif; color: #333; vertical-align: bottom; padding-bottom: 2mm; } }` : ''}
+  const baseStyle = `
 * { box-sizing: border-box; }
 body { margin: 0; color: #111; background: #fff; font: 10.5pt/1.65 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Roman", serif; }
 .paper-head { text-align: center; margin-bottom: 14pt; padding-bottom: 8pt; border-bottom: 1pt solid #bbb; }
@@ -1902,7 +1897,90 @@ h3 { font-size: 11pt; margin: 10pt 0 6pt; break-after: avoid; }
 .ans-grid td { text-align: center; min-width: 24pt; }
 .sol-box { margin: 6pt 0 2pt 14pt; padding: 6pt 9pt; border-left: 2pt solid #2f6b4f; background: #f9faf8; font-size: 9.5pt; }
 .sol-row { margin: 3pt 0; }
-.rule-line, .src-line { margin: 4pt 0; font-size: 9pt; color: #333; }
+.rule-line, .src-line { margin: 4pt 0; font-size: 9pt; color: #333; }`;
+
+  // 8K folded booklet (4 logical pages/sheet): paginate student non-grading printouts and show compact student header only on pages 1, 5, 9, 13...
+  if (mode === 'student' && typeof document !== 'undefined' && document.body) {
+    const sheetCss = `
+@page { size: A4; margin: 0; }
+${baseStyle}
+.print-sheet { width: 210mm; height: 297mm; padding: 16mm 18mm; position: relative; overflow: hidden; page-break-after: always; break-after: page; background: #fff; display: flex; flex-direction: column; }
+.print-sheet:last-child { page-break-after: auto; break-after: auto; }
+.print-sheet-body { flex: 1; min-height: 0; overflow: hidden; }
+.sheet-student-hdr { position: absolute; top: 6mm; left: 18mm; right: 18mm; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1mm; border-bottom: 0.5pt solid #999; text-align: center; white-space: nowrap; }
+.sheet-student-hdr .hdr-fill { display: inline-block; width: 24mm; border-bottom: 0.6pt solid #333; margin-right: 6mm; transform: translateY(-0.5mm); }
+.sheet-student-hdr .hdr-fill:last-child { margin-right: 0; }`;
+    const measureHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>${sheetCss}
+#m-pool { position: absolute; left: 0; top: 0; width: 174mm; visibility: hidden; }</style></head><body>
+<div class="print-sheet" id="ref-sheet"><div class="print-sheet-body" id="ref-body"></div></div>
+<div id="m-pool">${parts.join('')}</div></body></html>`;
+    const frame = document.createElement('iframe');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.cssText = 'position:fixed;left:-99999px;top:0;width:220mm;height:310mm;border:0;visibility:hidden;pointer-events:none';
+    document.body.appendChild(frame);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('打印分页超时')), 15000);
+        frame.onload = async () => {
+          clearTimeout(timer);
+          try {
+            const imgs = Array.from(frame.contentDocument?.images || []);
+            await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })));
+            resolve();
+          } catch (e) { reject(e); }
+        };
+        frame.srcdoc = measureHtml;
+      });
+      const fdoc = frame.contentDocument;
+      const refBody = fdoc.getElementById('ref-body');
+      const pool = fdoc.getElementById('m-pool');
+      const refH = refBody?.clientHeight || 0;
+      if (refH >= 200 && pool) {
+        const usable = Math.floor(refH * 0.99);
+        const blocks = Array.from(pool.children);
+        const pages = [];
+        let cur = [];
+        refBody.innerHTML = '';
+        const overflows = () => {
+          const last = refBody.lastElementChild;
+          if (!last) return false;
+          return (last.getBoundingClientRect().bottom - refBody.getBoundingClientRect().top) > usable || refBody.scrollHeight > refH + 1;
+        };
+        for (let i = 0; i < blocks.length; i++) {
+          const el = blocks[i];
+          const clone = el.cloneNode(true);
+          refBody.appendChild(clone);
+          if (overflows() && cur.length > 0) {
+            refBody.removeChild(clone);
+            pages.push(cur);
+            cur = [];
+            refBody.innerHTML = '';
+            refBody.appendChild(el.cloneNode(true));
+          }
+          cur.push(el.outerHTML);
+        }
+        if (cur.length) pages.push(cur);
+        const hdrHtml = `<div class="sheet-student-hdr">班级：<span class="hdr-fill"></span>姓名：<span class="hdr-fill"></span>学号：<span class="hdr-fill"></span></div>`;
+        const sheetsHtml = pages.map((pBlocks, idx) => {
+          const pageNo = idx + 1;
+          return `<div class="print-sheet" data-page="${pageNo}">${pageNo % 4 === 1 ? hdrHtml : ''}<div class="print-sheet-body">${pBlocks.join('')}</div></div>`;
+        }).join('');
+        return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<title>${escapeDoc(edition.name || '生物试卷')}</title>
+<style>${sheetCss}</style>${'</' + 'head>'}<body>${sheetsHtml}</body></html>`;
+      }
+    } catch {} finally {
+      frame.remove();
+    }
+  }
+
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<title>${escapeDoc(edition.name || '生物试卷')}</title>
+<style>
+@page { size: A4; margin: 16mm 18mm; }
+${baseStyle}
 </style>${'</' + 'head>'}<body>${parts.join('')}</body></html>`;
 }
 

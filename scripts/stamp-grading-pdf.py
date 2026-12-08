@@ -367,6 +367,37 @@ for i in 0..<totalPages {
     let hPt = pageRect.height
     let insetPt = 6.0 * mmToPt
     let anchorPt = 4.0 * mmToPt
+    let pageNo = i + 1
+
+    // 8K folded booklet (4 logical pages/sheet): ensure page 1, 5, 9, 13... has compact top student info header
+    if pageNo % 4 == 1 {
+        let topBandPt = 14.5 * mmToPt
+        let topRect = CGRect(x: 0, y: hPt - topBandPt, width: wPt, height: topBandPt)
+        let topText = page.selection(for: topRect)?.string ?? ""
+        let hasTopHdr = topText.contains("班级") && topText.contains("姓名") && topText.contains("学号")
+        if !hasTopHdr {
+            let hdrText = "班级：____________　　姓名：____________　　学号：____________"
+            let font = NSFont(name: "Songti SC", size: 9.0) ?? NSFont.systemFont(ofSize: 9.0)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor(calibratedRed: 0.2, green: 0.2, blue: 0.2, alpha: 1.0)
+            ]
+            let attrStr = NSAttributedString(string: hdrText, attributes: attrs)
+            let ctLine = CTLineCreateWithAttributedString(attrStr)
+            let lineW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: (wPt - lineW) * 0.5, y: hPt - 9.8 * mmToPt)
+            CTLineDraw(ctLine, ctx)
+            ctx.setStrokeColor(CGColor(red: 0.6, green: 0.6, blue: 0.6, alpha: 1.0))
+            ctx.setLineWidth(0.5)
+            let ruleY = hPt - 11.4 * mmToPt
+            ctx.move(to: CGPoint(x: 15.0 * mmToPt, y: ruleY))
+            ctx.addLine(to: CGPoint(x: wPt - 15.0 * mmToPt, y: ruleY))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+    }
 
     // White mask over footer strip (leaves 6..10mm corner anchors untouched)
     ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
