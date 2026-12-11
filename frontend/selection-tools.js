@@ -562,7 +562,7 @@ function extractQuestionYear(q, origin, sources, aliases, paperTags) {
 
 const selectionTools = {
   data(){return {queuePage:1,appliedPhoto:null,photoPreview:'',photoSourceId:'',newStem:'',newAnswer:'',newAnalysis:'',wordChoices:[],wordNumber:0,fileSequence:0,readingSingle:false,newSource:'',newType:'单选题',pageNo:1,pageSize:(()=>{try{const n=Number(localStorage.getItem('biofolio-page-size'));return [10,20,50].includes(n)?n:10}catch{return 10}})(),paperName:'',editions:saved.editions||[],reviewId:'',reviewNumber:0,
-    paperPurpose:'',purposeNames:saved.purposeNames||[],newPurpose:'',newExam:false,examPurposes:saved.examPurposes||['考试试卷','周考试卷'],purposeError:'',purposeFilter:'',formats:[],deletedFormats:saved.deletedFormats||[],gradingFormats:saved.gradingFormats||[],formatAliases:saved.formatAliases||{},studentIdDigits:normalizeStudentIdDigits(saved.studentIdDigits),schoolHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsDigits:normalizeStudentIdDigits(saved.studentIdDigits),gradingSettingsHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsNotice:'',formatRenameId:'',formatRenameText:'',formatMessage:'',formatBusy:false,wordBusy:false,wordNotice:{},gradingPackSyncBusy:false,remoteGradingStats:null,remoteGradingStatsLoading:false,remoteGradingStatsError:'',remoteGradingReqToken:0,draftImgTiers:{},stampTargetEdition:null,sealDialogEdition:null,sealDragging:false,sealBlockError:'',sealNotice:'',editionEditTarget:null,editionEditName:'',editionEditPurpose:'',basketDocked:false,fixes:saved.fixes||{},editField:'',editValue:'',helper:'',scoreInput:'',scoreSources:[],scoreMessage:'',scoreNotice:'',scorePreview:[],scoreGaps:[],scoreAutoMaxCols:[],scoreMaxDraft:{},scoreMaxTouched:{},scoreThreshold:40,scoreMarks:[],scoreTab:false}},
+    paperPurpose:'',purposeNames:saved.purposeNames||[],newPurpose:'',newExam:false,examPurposes:saved.examPurposes||['考试试卷','周考试卷'],purposeError:'',purposeFilter:'',formats:[],deletedFormats:saved.deletedFormats||[],gradingFormats:saved.gradingFormats||[],formatAliases:saved.formatAliases||{},studentIdDigits:normalizeStudentIdDigits(saved.studentIdDigits),schoolHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsDigits:normalizeStudentIdDigits(saved.studentIdDigits),gradingSettingsHeader:typeof saved.schoolHeader==='string'?saved.schoolHeader:'',gradingSettingsNotice:'',formatRenameId:'',formatRenameText:'',formatMessage:'',formatBusy:false,wordBusy:false,wordNotice:{},gradingPackSyncBusy:false,remoteGradingStats:null,remoteGradingStatsLoading:false,remoteGradingStatsError:'',remoteGradingReqToken:0,draftImgTiers:{},draftFormatId:'',stampTargetEdition:null,sealDialogEdition:null,sealDragging:false,sealBlockError:'',sealNotice:'',editionEditTarget:null,editionEditName:'',editionEditPurpose:'',basketDocked:false,fixes:saved.fixes||{},editField:'',editValue:'',helper:'',scoreInput:'',scoreSources:[],scoreMessage:'',scoreNotice:'',scorePreview:[],scoreGaps:[],scoreAutoMaxCols:[],scoreMaxDraft:{},scoreMaxTouched:{},scoreThreshold:40,scoreMarks:[],scoreTab:false}},
   computed:{
     usedQuestionIds(){return new Set(this.liveEditions.flatMap(e=>e.ids||[]))},
     questionYears(){
@@ -761,7 +761,7 @@ const selectionTools = {
       if(!this.bag.length)return;
       if(!confirm('清空试题篮里的全部 '+this.bag.length+' 道题？'))return;
       const old=this.bag;this.bag=[];
-      if(this.persist(()=>{this.bag=old}))this.notify('已清空试题篮');
+      if(this.persist(()=>{this.bag=old})){this.draftFormatId='';this.notify('已清空试题篮')}
     },
     toggleWrong(q){
       const id=typeof q==='string'?q:q?.id;
@@ -815,6 +815,8 @@ const selectionTools = {
       const item={id:selectionUUID(),isExam:this.examMode,purpose,name:this.paperName.trim(),date:new Date().toLocaleString('zh-CN'),ids:selected.map(q=>q.id),versions:Object.fromEntries(selected.map(q=>[q.id,q.revision||0])),marked:[],stats:[]};
       if(scope)item.scope=scope;
       if(grading)item.grading=grading;
+      // 从已保存试卷载入试题篮修订时沿用原卷模板：丢了批改版会退回松散默认格式，页数平白多一两页
+      if(this.draftFormatId)item.formatId=this.draftFormatId;
       const pickedTiers=Object.fromEntries(item.ids.filter(id=>this.draftImgTiers?.[id]).map(id=>[id,this.draftImgTiers[id]]));
       if(Object.keys(pickedTiers).length)item.imgTiers=pickedTiers;
       item.fixes=Object.fromEntries(item.ids.filter(id=>this.fixes[id]).map(id=>[id,{...this.fixes[id]}]));
@@ -837,7 +839,7 @@ const selectionTools = {
       this.editions.unshift(item);this.bag=[];
       try{this.save()}catch(error){this.editions.shift();this.bag=draft;this.notify(error.message);if(this.page==='评分细则'){this.gradeError=error.message;this.$refs.paperOverview?.close()}return}
       this.$refs.paperOverview?.close();if(this.$refs.scopeDialog?.open)this.$refs.scopeDialog.close();
-      this.closeGradeTab(true);this.gradeDraft=null;this.overviewItem=null;this.draftMarks=null;this.examOverride=null;this.draftImgTiers={};
+      this.closeGradeTab(true);this.gradeDraft=null;this.overviewItem=null;this.draftMarks=null;this.examOverride=null;this.draftImgTiers={};this.draftFormatId='';
       this.$refs.basket?.close();this.basketDocked=false;this.paperName='';location.hash='review/'+encodeURIComponent(item.id);this.syncPage();
     },
     composeFromImportedPaper(paperId,opts={}){
@@ -920,6 +922,7 @@ const selectionTools = {
       this.examOverride=!!(edition.grading||edition.isExam);
       this.draftMarks=edition.grading?JSON.parse(JSON.stringify(edition.grading)):null;
       this.draftImgTiers=edition.imgTiers?{...edition.imgTiers}:{};
+      this.draftFormatId=edition.formatId||'';
       if(!this.persist(()=>{this.bag=oldBag}))return;
       if(window.innerWidth>=1200)this.basketDocked=true;
       this.go('组卷');
@@ -1055,7 +1058,22 @@ const selectionTools = {
         link.href=url;link.download=edition.name.replace(/[\\/:*?"<>|]/g,'_')+'（'+({teacher:'解析版',answers:'答案及评分标准'}[mode]||'学生版')+'）.docx';
         link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
         this.wordNotice={};
-        if(gradingMode && mode==='student'){
+        // Word 的确切分页前端拿不到：练习类学生版用同一套排版引擎估页数（批改版走
+        // paginateStudentPaper、默认格式走非批改打印分页，实测与 LibreOffice 转 PDF 页数一致），
+        // 超四页只提醒不阻断；估算失败或自定义非批改模板就静默跳过，绝不挡导出。
+        let pageWarn='';
+        if(mode==='student' && isPracticeEdition(edition) && (gradingMode || !edition.formatId)){
+          try{
+            const estPages=gradingMode
+              ? (await paginateStudentPaper(edition,items,{studentIdDigits:this.studentIdDigits,schoolHeader:gradingOpts?.schoolHeader||'',safetyRatio:0.99})).pageCount
+              : countPrintSheets(await buildEditionPrintHtml(edition,items,'student'));
+            pageWarn=practicePageWarning(edition,estPages,{estimated:true,grading:gradingMode});
+          }catch{}
+        }
+        if(pageWarn){
+          this.wordNotice={id:edition.id,text:pageWarn,warn:true};
+          this.notify(pageWarn);clearTimeout(this.timer);this.timer=setTimeout(()=>this.msg='',6000);
+        }else if(gradingMode && mode==='student'){
           this.notify('已导出单节可编辑草稿 Word（卷号 '+gradingOpts.paperId+'）；微调后可直接点「Word / PDF 封版盖章」拖回 .docx 一键转 PDF + 矢量盖码 + 出最新批改包（请用 300 DPI 扫描）');
         }
       }catch(error){this.wordNotice={id:edition.id,text:error.message}}finally{this.wordBusy=false}
@@ -1172,8 +1190,9 @@ const selectionTools = {
         }
         if(this.$refs.sealDialog?.open)this.$refs.sealDialog.close();
         this.sealNotice='';
-        this.wordNotice={};
-        this.notify('已完成一键封版：已下载矢量盖章 PDF 与最新批改包 JSON（共 '+result.pageCount+' 页，BFGRID0 坐标已同步；请用 300 DPI 扫描）');
+        const sealWarn=practicePageWarning(edition,result.pageCount,{grading:true});
+        this.wordNotice=sealWarn?{id:edition.id,text:sealWarn,warn:true}:{};
+        this.notify(sealWarn||('已完成一键封版：已下载矢量盖章 PDF 与最新批改包 JSON（共 '+result.pageCount+' 页，BFGRID0 坐标已同步；请用 300 DPI 扫描）'));
       }catch(error){
         if(error?.code==='BFGRID0_MISSING'){
           this.wordNotice={id:edition.id,text:'已阻断封版：客观题答题框定位锚点（BFGRID0）缺失'};

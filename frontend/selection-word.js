@@ -63,13 +63,25 @@ async function wordImage(nodeOrSrc, isSubjective=false){
     transformation: { width: widthPx96, height: heightPx96 }
   });
 }
+const WORD_SUB_START_RE = /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[ⅠⅡⅢⅣⅤ]\s*[.．、])/;
+const WORD_SUB_INLINE_RE = /(?:^|[\n。；！？:\s\u3000])(?:[（(]\s*1\s*[)）]|①|Ⅰ\s*[.．、])/;
+
+function estimateWordTextHeightMm(text, charsPerLine = 42) {
+  const s = String(text || '').trim();
+  if (!s) return 0;
+  let units = 0;
+  for (const ch of s) units += ch.charCodeAt(0) > 127 ? 1 : 0.55;
+  const lines = Math.max(1, Math.ceil(units / Math.max(10, charsPerLine)));
+  return lines * 6.15 + 0.8;
+}
+
 async function wordBlocks(html, prefix='', blockOpts={}){
   const compact = Boolean(blockOpts.compact);
   const isSubjective = Boolean(blockOpts.isSubjective);
   const afterSp = compact ? 18 : 60;
   const baseRun = compact ? { size: 24 } : {};
   const root=document.createElement('template');root.innerHTML=html;
-  const rawSpecs=[];let runs=prefix?[new docx.TextRun({...baseRun,text:prefix})]:[];let lineStart=true;let paraHasImg=false;let paraAlign=blockOpts.align||undefined;
+  const rawSpecs=[];let runs=prefix?[new docx.TextRun({...baseRun,text:prefix})]:[];let lineStart=true;let paraHasImg=false;let paraAlign=blockOpts.align||undefined;let paraText='';let paraMaxImgHMm=0;
   function flush(){
     if(runs.length){
       const spacing = compact
@@ -77,9 +89,17 @@ async function wordBlocks(html, prefix='', blockOpts={}){
             ? { after: 14, line: 240, lineRule: docx.LineRuleType.AUTO }
             : { after: afterSp, line: 348, lineRule: docx.LineRuleType.EXACT })
         : { after: afterSp };
+      const trimmed = paraText.trim();
+      const estHMm = paraHasImg
+        ? Math.max(paraMaxImgHMm || 45, estimateWordTextHeightMm(trimmed)) + 1.5
+        : estimateWordTextHeightMm(trimmed);
       rawSpecs.push({
         kind: 'p',
         hasImg: paraHasImg,
+        text: trimmed,
+        startsSub: WORD_SUB_START_RE.test(trimmed),
+        containsSub: WORD_SUB_START_RE.test(trimmed) || WORD_SUB_INLINE_RE.test(trimmed),
+        estHMm,
         opts: {
           children: runs,
           ...(paraAlign ? { alignment: paraAlign } : {}),
@@ -93,16 +113,23 @@ async function wordBlocks(html, prefix='', blockOpts={}){
     lineStart=true;
     paraHasImg=false;
     paraAlign=blockOpts.align||undefined;
+    paraText='';
+    paraMaxImgHMm=0;
   }
   async function visit(node,style={}){
     if(node.nodeType===Node.TEXT_NODE){
       let text=node.textContent;
       if(lineStart){text=wordLineStart(text);if(!text)return;lineStart=false}
+      paraText+=text;
       runs.push(new docx.TextRun({...baseRun,...style,text}));return;
     }
     const tag=node.nodeName;
-    if(tag==='IMG'){runs.push(await wordImage(node, isSubjective));paraHasImg=true;lineStart=false;return}
-    if(tag==='BR'){runs.push(new docx.TextRun({break:1}));lineStart=true;return}
+    if(tag==='IMG'){
+      const hMm = Number(node.getAttribute?.('data-h-mm')) || 45;
+      if(hMm > paraMaxImgHMm) paraMaxImgHMm = hMm;
+      runs.push(await wordImage(node, isSubjective));paraHasImg=true;lineStart=false;return;
+    }
+    if(tag==='BR'){paraText+='\n';runs.push(new docx.TextRun({break:1}));lineStart=true;return}
     if(tag==='TABLE'){
       flush();
       const noBdr={style:docx.BorderStyle.NONE,size:0,color:'auto'};
@@ -115,63 +142,88 @@ async function wordBlocks(html, prefix='', blockOpts={}){
         const leftDxa = Math.round((leftMm / 180) * totalDxa);
         const rightDxa = totalDxa - leftDxa;
         const keepInside = Boolean(blockOpts.keepQuestionIntact);
-        const leftKids = row.cells[0] ? await wordBlocks(row.cells[0].innerHTML, '', { compact: true, isSubjective, keepAllNext: keepInside }) : [];
-        const rightKids = row.cells[1] ? await wordBlocks(row.cells[1].innerHTML, '', { compact: true, isSubjective, align: docx.AlignmentType.RIGHT }) : [];
+        const leftHtml = row.cells[0]?.innerHTML || '';
+        const rightHtml = row.cells[1]?.innerHTML || '';
+        const leftText = (row.cells[0]?.textContent || '').trim();
+        const rightImgHMm = Number(row.cells[1]?.querySelector?.('img')?.getAttribute('data-h-mm')) || 45;
+        const estHMm = Math.max(rightImgHMm, estimateWordTextHeightMm(leftText, Math.max(12, Math.floor(leftMm / 4.28)))) + 2;
+        const leftParas = Array.from(row.cells[0]?.querySelectorAll?.('p') || []);
+        const containsSub = leftParas.some(p => WORD_SUB_START_RE.test((p.textContent || '').trim()))
+          || WORD_SUB_START_RE.test(leftText)
+          || WORD_SUB_INLINE_RE.test(leftText);
         rawSpecs.push({
           kind: 'table',
+          tableKind: 'fig-wrap',
           hasImg: true,
-          node: new docx.Table({
-            layout: docx.TableLayoutType.FIXED,
-            width: { size: totalDxa, type: docx.WidthType.DXA },
-            columnWidths: [leftDxa, rightDxa],
-            borders: { top: noBdr, bottom: noBdr, left: noBdr, right: noBdr, insideHorizontal: noBdr, insideVertical: noBdr },
-            rows: [new docx.TableRow({
-              cantSplit: true,
-              children: [
-                new docx.TableCell({
-                  width: { size: leftDxa, type: docx.WidthType.DXA },
-                  borders: cellBdrs,
-                  margins: { top: 0, bottom: 0, left: 0, right: 113 },
-                  verticalAlign: docx.VerticalAlign.TOP,
-                  children: leftKids.length ? leftKids : [new docx.Paragraph({ snapToGrid: false, spacing: { after: 0, line: 240 }, children: [] })]
-                }),
-                new docx.TableCell({
-                  width: { size: rightDxa, type: docx.WidthType.DXA },
-                  borders: cellBdrs,
-                  margins: { top: 0, bottom: 0, left: 40, right: 0 },
-                  verticalAlign: docx.VerticalAlign.CENTER,
-                  children: rightKids.length ? rightKids : [new docx.Paragraph({ snapToGrid: false, spacing: { after: 0, line: 240 }, children: [] })]
-                })
-              ]
-            })]
-          })
+          text: leftText,
+          startsSub: WORD_SUB_START_RE.test(leftText),
+          containsSub,
+          estHMm,
+          build: async (keepTableNext) => {
+            const leftKids = leftHtml ? await wordBlocks(leftHtml, '', { compact: true, isSubjective, keepAllNext: keepInside || keepTableNext, keepLastNext: keepTableNext }) : [];
+            const rightKids = rightHtml ? await wordBlocks(rightHtml, '', { compact: true, isSubjective, align: docx.AlignmentType.RIGHT, keepLastNext: keepTableNext }) : [];
+            return new docx.Table({
+              layout: docx.TableLayoutType.FIXED,
+              width: { size: totalDxa, type: docx.WidthType.DXA },
+              columnWidths: [leftDxa, rightDxa],
+              borders: { top: noBdr, bottom: noBdr, left: noBdr, right: noBdr, insideHorizontal: noBdr, insideVertical: noBdr },
+              rows: [new docx.TableRow({
+                cantSplit: true,
+                children: [
+                  new docx.TableCell({
+                    width: { size: leftDxa, type: docx.WidthType.DXA },
+                    borders: cellBdrs,
+                    margins: { top: 0, bottom: 0, left: 0, right: 113 },
+                    verticalAlign: docx.VerticalAlign.TOP,
+                    children: leftKids.length ? leftKids : [new docx.Paragraph({ snapToGrid: false, ...(keepTableNext ? { keepNext: true } : {}), spacing: { after: 0, line: 240 }, children: [] })]
+                  }),
+                  new docx.TableCell({
+                    width: { size: rightDxa, type: docx.WidthType.DXA },
+                    borders: cellBdrs,
+                    margins: { top: 0, bottom: 0, left: 40, right: 0 },
+                    verticalAlign: docx.VerticalAlign.CENTER,
+                    children: rightKids.length ? rightKids : [new docx.Paragraph({ snapToGrid: false, ...(keepTableNext ? { keepNext: true } : {}), spacing: { after: 0, line: 240 }, children: [] })]
+                  })
+                ]
+              })]
+            });
+          }
         });
         return;
       }
 
       if(node.getAttribute('data-fig-pair')==='2' && node.rows.length){
         const colW = Math.floor(totalDxa / 2);
-        const cells = [];
-        for (const cell of node.rows[0].cells) {
-          const kids = await wordBlocks('<p>' + cell.innerHTML + '</p>', '', { compact: true, isSubjective, align: docx.AlignmentType.CENTER });
-          cells.push(new docx.TableCell({
-            width: { size: colW, type: docx.WidthType.DXA },
-            borders: cellBdrs,
-            margins: { top: 20, bottom: 20, left: 40, right: 40 },
-            verticalAlign: docx.VerticalAlign.CENTER,
-            children: kids.length ? kids : [new docx.Paragraph({ snapToGrid: false, spacing: { after: 0, line: 240 }, children: [] })]
-          }));
-        }
+        const cellHtmls = Array.from(node.rows[0].cells).map(c => c.innerHTML);
+        const maxH = Math.max(45, ...Array.from(node.querySelectorAll('img')).map(im => Number(im.getAttribute('data-h-mm')) || 45));
         rawSpecs.push({
           kind: 'table',
+          tableKind: 'fig-pair',
           hasImg: true,
-          node: new docx.Table({
-            layout: docx.TableLayoutType.FIXED,
-            width: { size: colW * 2, type: docx.WidthType.DXA },
-            columnWidths: [colW, colW],
-            borders: { top: noBdr, bottom: noBdr, left: noBdr, right: noBdr, insideHorizontal: noBdr, insideVertical: noBdr },
-            rows: [new docx.TableRow({ cantSplit: true, children: cells })]
-          })
+          text: '',
+          startsSub: false,
+          containsSub: false,
+          estHMm: maxH + 3,
+          build: async (keepTableNext) => {
+            const cells = [];
+            for (const cHtml of cellHtmls) {
+              const kids = await wordBlocks('<p>' + cHtml + '</p>', '', { compact: true, isSubjective, align: docx.AlignmentType.CENTER, keepLastNext: keepTableNext });
+              cells.push(new docx.TableCell({
+                width: { size: colW, type: docx.WidthType.DXA },
+                borders: cellBdrs,
+                margins: { top: 20, bottom: 20, left: 40, right: 40 },
+                verticalAlign: docx.VerticalAlign.CENTER,
+                children: kids.length ? kids : [new docx.Paragraph({ snapToGrid: false, ...(keepTableNext ? { keepNext: true } : {}), spacing: { after: 0, line: 240 }, children: [] })]
+              }));
+            }
+            return new docx.Table({
+              layout: docx.TableLayoutType.FIXED,
+              width: { size: colW * 2, type: docx.WidthType.DXA },
+              columnWidths: [colW, colW],
+              borders: { top: noBdr, bottom: noBdr, left: noBdr, right: noBdr, insideHorizontal: noBdr, insideVertical: noBdr },
+              rows: [new docx.TableRow({ cantSplit: true, children: cells })]
+            });
+          }
         });
         return;
       }
@@ -187,7 +239,7 @@ async function wordBlocks(html, prefix='', blockOpts={}){
           const keepRowNext = Boolean(blockOpts.keepQuestionIntact) && ri < rCount - 1;
           const cells=[];
           for(const cell of row.cells){
-            const children=await wordBlocks('<p>'+cell.innerHTML+'</p>','',{compact:true,keepAllNext:keepRowNext});
+            const children=await wordBlocks('<p>'+cell.innerHTML+'</p>','',{compact:true,keepAllNext:keepRowNext,keepLastNext:keepRowNext});
             cells.push(new docx.TableCell({
               width:{size:colW,type:docx.WidthType.DXA},
               borders:cellBdrs,
@@ -200,7 +252,12 @@ async function wordBlocks(html, prefix='', blockOpts={}){
         if(rows.length){
           rawSpecs.push({
             kind: 'table',
+            tableKind: 'opt-grid',
             hasImg: false,
+            text: (node.textContent || '').trim(),
+            startsSub: false,
+            containsSub: false,
+            estHMm: rows.length * 7.5,
             node: new docx.Table({
               layout:docx.TableLayoutType.FIXED,
               width:{size:colW*optCols,type:docx.WidthType.DXA},
@@ -212,16 +269,47 @@ async function wordBlocks(html, prefix='', blockOpts={}){
         }
         return;
       }
-      const rows=[];
-      for(const row of node.rows){
-        const cells=[];
-        for(const cell of row.cells){
-          const children=await wordBlocks(cell.innerHTML,'',blockOpts);
-          cells.push(new docx.TableCell({children:children.length?children:[new docx.Paragraph('')],columnSpan:Number(cell.getAttribute('colspan'))||undefined,rowSpan:Number(cell.getAttribute('rowspan'))||undefined}));
-        }
-        rows.push(new docx.TableRow({children:cells}));
+      const rowData = Array.from(node.rows).map(row => Array.from(row.cells).map(cell => ({
+        html: cell.innerHTML,
+        colSpan: Number(cell.getAttribute('colspan')) || undefined,
+        rowSpan: Number(cell.getAttribute('rowspan')) || undefined
+      })));
+      if(rowData.length){
+        rawSpecs.push({
+          kind: 'table',
+          tableKind: 'data',
+          hasImg: Boolean(node.querySelector('img')),
+          text: (node.textContent || '').trim(),
+          startsSub: false,
+          containsSub: false,
+          estHMm: rowData.length * 7.5 + 2,
+          build: async (keepTableNext) => {
+            const rows = [];
+            const lockAllRows = keepTableNext && rowData.length <= 6;
+            for (let ri = 0; ri < rowData.length; ri++) {
+              const lockThisRow = lockAllRows || (keepTableNext && ri === rowData.length - 1);
+              const cells = [];
+              for (const c of rowData[ri]) {
+                const children = await wordBlocks(c.html, '', {
+                  ...blockOpts,
+                  bindStemToMedia: false,
+                  bindStemToFirstSub: false,
+                  keepAllNext: lockThisRow,
+                  keepLastNext: lockThisRow
+                });
+                cells.push(new docx.TableCell({
+                  children: children.length ? children : [new docx.Paragraph({ ...(lockThisRow ? { keepNext: true } : {}), children: [] })],
+                  columnSpan: c.colSpan,
+                  rowSpan: c.rowSpan
+                }));
+              }
+              rows.push(new docx.TableRow({ cantSplit: true, children: cells }));
+            }
+            return new docx.Table({ rows, width: { size: 100, type: docx.WidthType.PERCENTAGE } });
+          }
+        });
       }
-      if(rows.length)rawSpecs.push({kind:'table',hasImg:false,node:new docx.Table({rows,width:{size:100,type:docx.WidthType.PERCENTAGE}})});return;
+      return;
     }
     if((tag==='P'||tag==='DIV') && node.getAttribute?.('data-fig-center')==='1'){
       paraAlign = docx.AlignmentType.CENTER;
@@ -233,17 +321,43 @@ async function wordBlocks(html, prefix='', blockOpts={}){
   for(const child of root.content.childNodes)await visit(child);
   flush();
 
-  // Apply Carbon pagination lock policy:
+  // Apply pagination lock policy:
   // - Objective question (keepQuestionIntact): keepNext on all paragraphs except the final block
-  // - Subjective question (bindStemToMedia): bind ONLY stem paragraph (index 0) to an immediately following figure/media block
+  // - Subjective question (bindStemToFirstSub / bindStemToMedia): keep stem + intermediate media/intro
+  //   together with at least the first sub-question when estimated height fits on one page (<= 235mm);
+  //   otherwise fall back to binding only stem -> immediate figure if that fits.
+  let subjectiveLeadEnd = 0;
+  if ((blockOpts.bindStemToFirstSub || blockOpts.bindStemToMedia) && rawSpecs.length > 1) {
+    if (blockOpts.bindStemToFirstSub && !rawSpecs[0].containsSub) {
+      const firstSubIdx = rawSpecs.findIndex((sp, idx) => idx > 0 && (sp.startsSub || (sp.tableKind === 'fig-wrap' && sp.containsSub)));
+      const candEnd = firstSubIdx > 0 ? firstSubIdx : (rawSpecs[1]?.hasImg ? 1 : 0);
+      if (candEnd > 0) {
+        let sumHMm = 0;
+        for (let k = 0; k <= candEnd; k++) sumHMm += rawSpecs[k].estHMm || 0;
+        if (sumHMm <= 235) {
+          subjectiveLeadEnd = candEnd;
+        }
+      }
+    }
+    if (subjectiveLeadEnd === 0 && blockOpts.bindStemToMedia && rawSpecs[1]?.hasImg) {
+      const pairHMm = (rawSpecs[0].estHMm || 0) + (rawSpecs[1].estHMm || 0);
+      if (pairHMm <= 235) subjectiveLeadEnd = 1;
+    }
+  }
+
   const out=[];
   for(let idx=0; idx<rawSpecs.length; idx++){
     const sp = rawSpecs[idx];
-    if(sp.kind === 'table'){ out.push(sp.node); continue; }
     let keepNext = false;
     if(blockOpts.keepAllNext && idx < rawSpecs.length - 1) keepNext = true;
+    else if(blockOpts.keepLastNext && idx === rawSpecs.length - 1) keepNext = true;
     else if(blockOpts.keepQuestionIntact && idx < rawSpecs.length - 1) keepNext = true;
-    else if(blockOpts.bindStemToMedia && idx === 0 && rawSpecs[1]?.hasImg) keepNext = true;
+    else if(subjectiveLeadEnd > 0 && idx < subjectiveLeadEnd) keepNext = true;
+
+    if(sp.kind === 'table'){
+      out.push(sp.build ? await sp.build(keepNext) : sp.node);
+      continue;
+    }
     out.push(new docx.Paragraph({ ...sp.opts, ...(keepNext ? { keepNext: true } : {}) }));
   }
   return out;
@@ -381,7 +495,8 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
       compact:studentGrading,
       isSubjective:!isChoice,
       keepQuestionIntact:studentGrading&&isChoice,
-      bindStemToMedia:studentGrading&&!isChoice
+      bindStemToMedia:studentGrading&&!isChoice,
+      bindStemToFirstSub:mode==='student'&&!isChoice
     }));
     if(teacher){
       blocks.push(...await wordBlocks(item.answer,'【答案】'),...await wordBlocks(item.analysis,'【解析】'));

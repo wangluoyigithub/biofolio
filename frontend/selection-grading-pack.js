@@ -62,6 +62,35 @@ function isGradingFormatId(formatId, gradingFormats = []) {
     (Boolean(formatId) && Array.isArray(gradingFormats) && gradingFormats.includes(formatId));
 }
 
+// 练习/课后训练以 4 页为目标（正度 8K 一张纸打四页），但不写死：
+// 排不下时不硬压图片、不动机读参数，只在学生版导出时提醒，由老师决定删题或接受。
+// purpose 是老师自由填写的用途文本，库里单元检测卷的 purpose 也可能写着「课后训练」，
+// 所以名称/用途只要带大卷字样就一律不算练习，避免单元检测、考试卷误报。
+const PRACTICE_PAGE_TARGET = 4;
+const BIG_PAPER_RE = /单元检测|检测卷|考试|期中|期末|月考|周考|联考|模拟|高考|中考|一模|二模|三模|测试卷/;
+const PRACTICE_PURPOSE_RE = /练习|训练|精练|作业|课后|课时|随堂|巩固|习题|学案/;
+function isPracticeEdition(edition) {
+  if (!edition || edition.isExam) return false;
+  const purpose = String(edition.purpose || '').trim();
+  const name = String(edition.name || '').trim();
+  if (BIG_PAPER_RE.test(purpose) || BIG_PAPER_RE.test(name)) return false;
+  return PRACTICE_PURPOSE_RE.test(purpose) || (!purpose && PRACTICE_PURPOSE_RE.test(name));
+}
+// 返回 '' 表示不用提醒。opts.estimated=true 时页数是同版式估算（Word 前端拿不到确切分页）；
+// opts.grading=false 时补一句切批改版的提示（默认格式排版松，往往就是多一两页的真因）。
+function practicePageWarning(edition, pageCount, opts = {}) {
+  const n = Math.round(Number(pageCount));
+  if (!Number.isFinite(n) || n <= PRACTICE_PAGE_TARGET || !isPracticeEdition(edition)) return '';
+  let text = `提醒：这份练习现在${opts.estimated ? '约 ' : '是 '}${n} 页，超过四页（8K 一张纸打四页，超了就要多用一张纸）。导出照常进行——可以删两道题压回四页，也可以就这样印。`;
+  if (opts.grading === false) {
+    text += '这份卷还没选批改版模板，默认格式图片整块排、版面较松；在上面「Word 模板」切到「批改版（内置）」通常能少一两页。';
+  }
+  return text;
+}
+function countPrintSheets(html) {
+  return (String(html || '').match(/class="(?:print-sheet|grading-sheet)"/g) || []).length || null;
+}
+
 function formatQrPayload(paperId, pageNo) {
   return 'BF:' + paperId + ':' + pageNo;
 }
@@ -2065,6 +2094,22 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
   return tpl.innerHTML;
 }
 
+const SUB_QUESTION_START_RE = /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[ⅠⅡⅢⅣⅤ]\s*[.．、])/;
+const SUB_QUESTION_INLINE_RE = /(?:^|[\n。；！？:\s\u3000])(?:[（(]\s*1\s*[)）]|①|Ⅰ\s*[.．、])/;
+
+function chunkHasSubQuestion(chunkHtml) {
+  if (typeof document === 'undefined' || !chunkHtml) return false;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = chunkHtml;
+  const paras = tpl.content.querySelectorAll('p, div, td.fig-wrap-text p');
+  for (const el of paras) {
+    const txt = (el.textContent || '').trim();
+    if (SUB_QUESTION_START_RE.test(txt)) return true;
+  }
+  const fullTxt = (tpl.content.textContent || '').trim();
+  return SUB_QUESTION_START_RE.test(fullTxt) || SUB_QUESTION_INLINE_RE.test(fullTxt);
+}
+
 function splitQuestionHtmlChunks(faceHtml, isChoice = false) {
   if (typeof document === 'undefined' || !faceHtml || isChoice) return [faceHtml];
   const tpl = document.createElement('template');
@@ -2081,12 +2126,11 @@ function splitQuestionHtmlChunks(faceHtml, isChoice = false) {
     Boolean(n.querySelector?.('img,table'))
   );
 
-  const subStartRe = /^\s*(?:[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[ⅠⅡⅢⅣⅤ]\s*[.．、])/;
   const groups = [[]];
   for (const node of nodes) {
     const txt = (node.textContent || '').trim();
     const cur = groups[groups.length - 1];
-    const startsSub = node.nodeType === 1 && subStartRe.test(txt);
+    const startsSub = node.nodeType === 1 && SUB_QUESTION_START_RE.test(txt);
     const curHasMedia = cur.some(isLayoutMedia);
     if (cur.length > 0 && (startsSub || curHasMedia)) {
       groups.push([node]);
@@ -2138,6 +2182,11 @@ async function prepareStudentFlowUnits(edition, items) {
 
     const chunks = splitQuestionHtmlChunks(face, isChoice);
     if (chunks.length > 1) {
+      let leadSpan = 1;
+      if (!chunkHasSubQuestion(chunks[0])) {
+        const firstSubIdx = chunks.findIndex((c, idx) => idx > 0 && chunkHasSubQuestion(c));
+        leadSpan = firstSubIdx > 0 ? (firstSubIdx + 1) : 2;
+      }
       for (let ci = 0; ci < chunks.length; ci++) {
         const cls = ci === 0 ? 'q-item q-part-head' : (ci === chunks.length - 1 ? 'q-item q-part-cont q-part-last' : 'q-item q-part-cont');
         const inner = ci === 0
@@ -2147,6 +2196,7 @@ async function prepareStudentFlowUnits(edition, items) {
           kind: 'question',
           qIndex: i,
           isQuestionHead: ci === 0,
+          leadSpan: ci === 0 ? leadSpan : 1,
           item,
           prefix: ci === 0 ? prefix : '',
           faceHtml: ci === 0 ? face : '',
@@ -2158,6 +2208,7 @@ async function prepareStudentFlowUnits(edition, items) {
         kind: 'question',
         qIndex: i,
         isQuestionHead: true,
+        leadSpan: 1,
         item,
         prefix,
         faceHtml: face,
@@ -2323,6 +2374,10 @@ async function paginateStudentPaper(edition, items, opts = {}) {
   ${hdrHtml}
   <div class="sheet-content" id="ref-body"></div>
 </div>
+<div class="grading-sheet" id="ref-fresh-page" style="position:absolute;left:-9999px;top:0;visibility:hidden">
+  ${hdrHtml}
+  <div class="sheet-content" id="ref-fresh-body"></div>
+</div>
 <div id="measure-pool">
   <div id="m-lead">${leadHtml}</div>
   ${units.map((u, idx) => `<div data-u="${idx}">${u.html}</div>`).join('')}
@@ -2352,6 +2407,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
     const doc = frame.contentDocument;
     const refPage = doc.getElementById('ref-page');
     const refBody = doc.getElementById('ref-body');
+    const refFreshBody = doc.getElementById('ref-fresh-body');
     const refBodyH = refBody?.clientHeight || 0;
     if (refBodyH < 200) {
       return {
@@ -2382,6 +2438,32 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       const usedH = last.getBoundingClientRect().bottom - refBody.getBoundingClientRect().top;
       return usedH > usable || refBody.scrollHeight > refBodyH + 1;
     };
+    const fitsOnCurrentPage = (startIdx, endIdx) => {
+      const appended = [];
+      for (let k = startIdx; k <= endIdx; k++) {
+        if (unitNodes[k]) {
+          const c = unitNodes[k].cloneNode(true);
+          refBody.appendChild(c);
+          appended.push(c);
+        }
+      }
+      const over = overflows();
+      for (const c of appended) refBody.removeChild(c);
+      return !over;
+    };
+    const fitsOnFreshPage = (startIdx, endIdx) => {
+      if (!refFreshBody) return false;
+      refFreshBody.innerHTML = '';
+      for (let k = startIdx; k <= endIdx; k++) {
+        if (unitNodes[k]) refFreshBody.appendChild(unitNodes[k].cloneNode(true));
+      }
+      const last = refFreshBody.lastElementChild;
+      if (!last) return true;
+      const usedH = last.getBoundingClientRect().bottom - refFreshBody.getBoundingClientRect().top;
+      const fits = usedH <= usable && refFreshBody.scrollHeight <= refBodyH + 1;
+      refFreshBody.innerHTML = '';
+      return fits;
+    };
 
     for (let i = 0; i < units.length; i++) {
       const u = units[i];
@@ -2390,19 +2472,26 @@ async function paginateStudentPaper(edition, items, opts = {}) {
 
       if (u.kind === 'section' && i + 1 < units.length && unitNodes[i + 1]) {
         const hasContent = current.units.length > 0 || current.pageNo === 1;
-        const hClone = node.cloneNode(true);
-        const qClone = unitNodes[i + 1].cloneNode(true);
-        refBody.appendChild(hClone);
-        refBody.appendChild(qClone);
-        const pairOver = overflows();
-        refBody.removeChild(qClone);
-        if (pairOver && hasContent) {
-          refBody.removeChild(hClone);
+        const nextLeadSpan = units[i + 1]?.leadSpan || 1;
+        const candEnd = nextLeadSpan > 1 ? Math.min(units.length - 1, i + nextLeadSpan) : (i + 1);
+        const targetEnd = (candEnd > i + 1 && fitsOnFreshPage(i, candEnd)) ? candEnd : (i + 1);
+        if (hasContent && !fitsOnCurrentPage(i, targetEnd) && fitsOnFreshPage(i, targetEnd)) {
           startNextPage();
-          refBody.appendChild(node.cloneNode(true));
         }
+        refBody.appendChild(node.cloneNode(true));
         current.units.push(u);
         continue;
+      }
+
+      // Keep subjective question stem together with at least its first sub-question when they fit on one page.
+      if (u.kind === 'question' && u.isQuestionHead && (u.leadSpan || 1) > 1 && current.units.length > 0) {
+        const leadEnd = Math.min(units.length - 1, i + u.leadSpan - 1);
+        if (!fitsOnCurrentPage(i, leadEnd) && fitsOnFreshPage(i, leadEnd)) {
+          startNextPage();
+          refBody.appendChild(node.cloneNode(true));
+          current.units.push(u);
+          continue;
+        }
       }
 
       const clone = node.cloneNode(true);
@@ -2485,8 +2574,9 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
   const stampedSheets = layout.pages.map(p => {
     const bodyHtml = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
     const stampHtml = buildGradingStampOverlayHtml(paperId, p.pageNo, totalPages);
-    // 8K folded booklet: 4 logical pages per physical sheet -> stamp student info header only on page 1, 5, 9, 13...
-    const sheetStartHdr = (p.pageNo % 4 === 1) ? studentHdrHtml : '';
+    // 8K folded booklet: 4 logical pages per physical sheet -> stamp student info header on page 5, 9, 13...
+    // Page 1 already carries the title-below student bar with machine-readable ID boxes (keep single set).
+    const sheetStartHdr = (p.pageNo > 1 && p.pageNo % 4 === 1) ? studentHdrHtml : '';
     return `<div class="grading-sheet" data-page="${p.pageNo}">
       ${sheetStartHdr}
       ${hdrHtml}
@@ -2655,7 +2745,7 @@ async function stampPdfVectorWithPdfLib(pdfBytes, opts = {}) {
   const hasCenterPageNo = Array.isArray(opts.hasCenterPageNo) ? opts.hasCenterPageNo : [];
   const hasTopStudentHdr = Array.isArray(opts.hasTopStudentHdr) ? opts.hasTopStudentHdr : [];
   let embeddedStudentHdrImg = null;
-  const needsStampStudentHdr = pages.some((_, idx) => ((idx + 1) % 4 === 1) && !hasTopStudentHdr[idx]);
+  const needsStampStudentHdr = pages.some((_, idx) => ((idx + 1) > 1 && (idx + 1) % 4 === 1) && !hasTopStudentHdr[idx]);
   if (needsStampStudentHdr) {
     const hdrPng = await renderSheetStudentHeaderPngBytes();
     if (hdrPng) embeddedStudentHdrImg = await pdfDoc.embedPng(hdrPng);
@@ -2667,8 +2757,9 @@ async function stampPdfVectorWithPdfLib(pdfBytes, opts = {}) {
     const { width: wPt, height: hPt } = page.getSize();
     const mmToPt = wPt / 210.0;
 
-    // 0. 8K folded sheet (4 logical pages/sheet): ensure page 1, 5, 9, 13... has top student info header
-    if ((pageNo % 4 === 1) && !hasTopStudentHdr[i] && embeddedStudentHdrImg) {
+    // 0. 8K folded sheet (4 logical pages/sheet): ensure page 5, 9, 13... has top student info header
+    // (Page 1 already carries the title-below student bar + machine-readable ID boxes).
+    if (pageNo > 1 && (pageNo % 4 === 1) && !hasTopStudentHdr[i] && embeddedStudentHdrImg) {
       page.drawImage(embeddedStudentHdrImg, {
         x: 15.0 * mmToPt,
         y: hPt - 11.4 * mmToPt,
@@ -3359,9 +3450,10 @@ async function configureSingleSectionGradingWord(docxBlob, opts) {
 </Relationships>`;
   zip.file('word/media/bf_anchor.png', solidBlackSquarePngBytes(32));
   // 8K folded booklet (4 logical pages/sheet):
-  // - Page 1 uses native <w:titlePg/> first-page header (header_bf_first.xml) with student info bar
-  // - Pages 2..N use default header (header_bf.xml) with Word IF fields for pages 5, 9, 13... (and PDF sealing stamps pageNo % 4 === 1)
-  zip.file('word/header_bf_first.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: true }));
+  // - Page 1 uses native <w:titlePg/> first-page header (header_bf_first.xml) WITHOUT duplicate student info bar
+  //   (Page 1 body already has the title-below student info + machine-readable ID boxes)
+  // - Pages 2..N use default header (header_bf.xml) with Word IF fields for pages 5, 9, 13... (and PDF sealing stamps pageNo > 1 && pageNo % 4 === 1)
+  zip.file('word/header_bf_first.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: false }));
   zip.file('word/_rels/header_bf_first.xml.rels', headerAnchorRels);
   zip.file('word/header_bf.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: false, includeMod4StudentField: true }));
   zip.file('word/_rels/header_bf.xml.rels', headerAnchorRels);

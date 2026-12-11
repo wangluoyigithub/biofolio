@@ -1963,7 +1963,7 @@ ${baseStyle}
         const hdrHtml = `<div class="sheet-student-hdr">班级：<span class="hdr-fill"></span>姓名：<span class="hdr-fill"></span>学号：<span class="hdr-fill"></span></div>`;
         const sheetsHtml = pages.map((pBlocks, idx) => {
           const pageNo = idx + 1;
-          return `<div class="print-sheet" data-page="${pageNo}">${pageNo % 4 === 1 ? hdrHtml : ''}<div class="print-sheet-body">${pBlocks.join('')}</div></div>`;
+          return `<div class="print-sheet" data-page="${pageNo}">${(pageNo > 1 && pageNo % 4 === 1) ? hdrHtml : ''}<div class="print-sheet-body">${pBlocks.join('')}</div></div>`;
         }).join('');
         return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
@@ -1986,6 +1986,7 @@ ${baseStyle}
 
 async function printEditionPdf(edition, items, mode, gradingOpts = null) {
   let html;
+  let pageCount = null;
   if (mode === 'student' && gradingOpts?.enabled) {
     const digits = normalizeStudentIdDigits(gradingOpts.studentIdDigits);
     const paperId = gradingOpts.paperId || await computePaperId(edition);
@@ -1995,6 +1996,7 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
       safetyRatio: 0.99
     });
     html = await buildGradingPrintHtml(edition, items, { ...gradingOpts, paperId, studentIdDigits: digits, layout });
+    pageCount = layout.pageCount || countPrintSheets(html);
     if (typeof syncGradingPackSilently === 'function' && typeof buildGradingPack === 'function' && edition?.id) {
       try {
         const pack = buildGradingPack(edition, items, {
@@ -2009,6 +2011,7 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
     }
   } else {
     html = await buildEditionPrintHtml(edition, items, mode);
+    pageCount = countPrintSheets(html);
   }
   const frame = document.createElement('iframe');
   frame.setAttribute('aria-hidden', 'true');
@@ -2031,6 +2034,7 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
   setTimeout(cleanup, 60000);
   frame.contentWindow.focus();
   frame.contentWindow.print();
+  return { pageCount, grading: Boolean(mode === 'student' && gradingOpts?.enabled) };
 }
 
 const pptAndPresenter = {
@@ -2223,9 +2227,14 @@ const pptAndPresenter = {
             schoolHeader
           };
         }
-        await printEditionPdf(edition, items, mode, gradingOpts);
-        this.wordNotice = {};
-        if (gradingOpts?.enabled) {
+        const printed = await printEditionPdf(edition, items, mode, gradingOpts);
+        const pageWarn = mode === 'student'
+          ? practicePageWarning(edition, printed?.pageCount, { grading: printed?.grading })
+          : '';
+        this.wordNotice = pageWarn ? { id: edition.id, text: pageWarn, warn: true } : {};
+        if (pageWarn) {
+          this.notify(pageWarn); clearTimeout(this.timer); this.timer = setTimeout(() => this.msg = '', 6000);
+        } else if (gradingOpts?.enabled) {
           this.notify('已打开批改版学生 PDF 打印预览（页脚 15mm 二维码适配正度 8K 缩印，请用 300 DPI 扫描）');
         }
       } catch (e) {

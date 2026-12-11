@@ -369,8 +369,9 @@ for i in 0..<totalPages {
     let anchorPt = 4.0 * mmToPt
     let pageNo = i + 1
 
-    // 8K folded booklet (4 logical pages/sheet): ensure page 1, 5, 9, 13... has compact top student info header
-    if pageNo % 4 == 1 {
+    // 8K folded booklet (4 logical pages/sheet): ensure page 5, 9, 13... has compact top student info header
+    // (Page 1 already carries the title-below student info + machine-readable ID boxes).
+    if pageNo > 1 && pageNo % 4 == 1 {
         let topBandPt = 14.5 * mmToPt
         let topRect = CGRect(x: 0, y: hPt - topBandPt, width: wPt, height: topBandPt)
         let topText = page.selection(for: topRect)?.string ?? ""
