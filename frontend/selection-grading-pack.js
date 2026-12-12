@@ -493,38 +493,61 @@ function decodeBasicEntities(str) {
     .replace(/&#39;|&apos;/gi, "'");
 }
 
+// A blank answer line may run onto a line of underscores only (optionally ending with
+// 「(答出两点)」/「。」); such a line continues the previous blank instead of adding a new one.
+const BLANK_FULL_WIDTH_LINE_RE = /^\s*＿{8,}/;
+const BLANK_PREV_TAIL_RE = /[_＿][。．.\s]*$/;
+const BLANK_PREV_SENTENCE_RE = /[。！？]$/;
+const BLANK_FULL_LINE_RE = /^\s*[_＿]{2,}(?:\s*[（(]\s*答出[^）)]*[）)])?[。．.\s]*$/;
+const BLANK_RUN_SRC = '([_＿]{2,})(?:\\s*[（(]\\s*(\\d+(?:\\.\\d+)?)\\s*分\\s*[）)])?';
+const BLANK_RUN_RE = /([_＿]{2,})(?:\s*[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)])?/g;
+
+// Splits a question face into the same visual lines used by the blank parser, keeping the
+// text-node offsets of every character so an answer line can be wrapped after parsing.
+function scanBlankFaceLines(html, opts = {}) {
+  if (!html) return { container: null, lines: [] };
+  const keepImgPlaceholder = Boolean(opts.keepImgPlaceholder);
+  if (typeof document === 'undefined') return { container: null, lines: null };
+  const el = document.createElement('template');
+  el.innerHTML = String(html);
+  if (keepImgPlaceholder) {
+    for (const img of el.content.querySelectorAll('img')) img.replaceWith(' [见参考答案图] ');
+  }
+  const lines = [];
+  let buf = '';
+  let parts = [];
+  const boundary = new Set(['P', 'DIV', 'BR', 'TD', 'TH', 'TR', 'LI']);
+  const flush = () => {
+    if (buf.trim()) lines.push({ text: buf, parts });
+    buf = '';
+    parts = [];
+  };
+  const walk = node => {
+    if (node.nodeType === 3) {
+      if (node.data) parts.push({ node, start: buf.length, text: node.data });
+      buf += node.data;
+      return;
+    }
+    if (node.nodeName === 'IMG') {
+      if (keepImgPlaceholder) buf += ' [见参考答案图] ';
+      else flush();
+      return;
+    }
+    const isB = boundary.has(node.nodeName);
+    if (isB) flush();
+    for (const ch of node.childNodes) walk(ch);
+    if (isB) flush();
+  };
+  walk(el.content);
+  flush();
+  return { container: el, lines };
+}
+
 function htmlToPlainLinesForBlanks(html, opts = {}) {
   if (!html) return [];
   const keepImgPlaceholder = Boolean(opts.keepImgPlaceholder);
-  if (typeof document !== 'undefined') {
-    const el = document.createElement('template');
-    el.innerHTML = String(html);
-    if (keepImgPlaceholder) {
-      for (const img of el.content.querySelectorAll('img')) img.replaceWith(' [见参考答案图] ');
-    }
-    const lines = [];
-    let buf = '';
-    const boundary = new Set(['P', 'DIV', 'BR', 'TD', 'TH', 'TR', 'LI']);
-    const flush = () => {
-      if (buf.trim()) lines.push(buf);
-      buf = '';
-    };
-    const walk = node => {
-      if (node.nodeType === 3) { buf += node.data; return; }
-      if (node.nodeName === 'IMG') {
-        if (keepImgPlaceholder) buf += ' [见参考答案图] ';
-        else flush();
-        return;
-      }
-      const isB = boundary.has(node.nodeName);
-      if (isB) flush();
-      for (const ch of node.childNodes) walk(ch);
-      if (isB) flush();
-    };
-    walk(el.content);
-    flush();
-    return lines;
-  }
+  const scanned = scanBlankFaceLines(html, opts);
+  if (scanned.lines) return scanned.lines.map(line => line.text);
 
   let raw = String(html);
   if (keepImgPlaceholder) {
@@ -540,6 +563,74 @@ function htmlToPlainLinesForBlanks(html, opts = {}) {
     .split(/\r?\n/)
     .map(s => s.replace(/\u00a0/g, ' '))
     .filter(s => s.trim() !== '');
+}
+
+// Wraps every printed answer line in <span data-blank-q data-blank-i> without changing the
+// characters, so the pagination iframe can measure each blank's rectangle. The numbering
+// follows extractStemBlankContexts exactly: underscore-only continuation lines keep the
+// preceding blank's number and are tagged data-blank-cont="1".
+function annotateBlankAnchors(faceHtml, questionNo) {
+  const scanned = scanBlankFaceLines(faceHtml, { keepImgPlaceholder: false });
+  if (!scanned.container || !scanned.lines || !scanned.lines.length) return { html: faceHtml, blankCount: 0 };
+  const qNo = String(questionNo);
+  const runs = [];
+  let previous = '';
+  let head = 0;
+  let count = 0;
+  for (const line of scanned.lines) {
+    const text = line.text;
+    const writingLine = BLANK_FULL_LINE_RE.test(text);
+    const continuation = writingLine && (
+      !previous ||
+      BLANK_PREV_TAIL_RE.test(previous) ||
+      (BLANK_FULL_WIDTH_LINE_RE.test(text) && BLANK_PREV_SENTENCE_RE.test(previous))
+    );
+    if (continuation) {
+      if (head > 0) {
+        for (const match of text.matchAll(new RegExp(BLANK_RUN_SRC, 'g'))) {
+          runs.push({ line, start: match.index, end: match.index + match[1].length, blank: head, cont: true });
+        }
+      }
+    } else {
+      for (const match of text.matchAll(new RegExp(BLANK_RUN_SRC, 'g'))) {
+        count += 1;
+        head = count;
+        runs.push({ line, start: match.index, end: match.index + match[1].length, blank: count, cont: false });
+      }
+    }
+    previous = text.trim();
+  }
+  if (!runs.length) return { html: faceHtml, blankCount: 0 };
+  const byNode = new Map();
+  for (const run of runs) {
+    for (const part of run.line.parts) {
+      const partStart = part.start;
+      const partEnd = part.start + part.text.length;
+      const from = Math.max(run.start, partStart);
+      const to = Math.min(run.end, partEnd);
+      if (to <= from) continue;
+      const list = byNode.get(part.node) || [];
+      list.push({ from: from - partStart, to: to - partStart, blank: run.blank, cont: run.cont });
+      byNode.set(part.node, list);
+    }
+  }
+  for (const [node0, list] of byNode) {
+    list.sort((a, b) => b.from - a.from);
+    let node = node0;
+    for (const piece of list) {
+      if (!node.parentNode) continue;
+      if (piece.to < node.data.length) node.splitText(piece.to);
+      const target = piece.from > 0 ? node.splitText(piece.from) : node;
+      if (!target || !target.parentNode) continue;
+      const span = document.createElement('span');
+      span.setAttribute('data-blank-q', qNo);
+      span.setAttribute('data-blank-i', String(piece.blank));
+      if (piece.cont) span.setAttribute('data-blank-cont', '1');
+      target.parentNode.insertBefore(span, target);
+      span.appendChild(target);
+    }
+  }
+  return { html: scanned.container.innerHTML, blankCount: count };
 }
 
 function getQuestionFaceHtmlForBlanks(q) {
@@ -572,11 +663,11 @@ function extractStemBlankContexts(q) {
   for (const rawLine of lines) {
     const text = rawLine;
     const leadTrimLen = text.length - text.replace(/^[\s\u3000\u00a0]+/, '').length;
-    const writingLine = /^\s*[_＿]{2,}(?:\s*[（(]\s*答出[^）)]*[）)])?[。．.\s]*$/.test(text);
+    const writingLine = BLANK_FULL_LINE_RE.test(text);
     const continuation = writingLine && (
       !previous ||
-      /[_＿][。．.\s]*$/.test(previous) ||
-      (/^\s*＿{8,}/.test(text) && /[。！？]$/.test(previous))
+      BLANK_PREV_TAIL_RE.test(previous) ||
+      (BLANK_FULL_WIDTH_LINE_RE.test(text) && BLANK_PREV_SENTENCE_RE.test(previous))
     );
 
     const subMarkers = [];
@@ -603,7 +694,7 @@ function extractStemBlankContexts(q) {
     };
 
     if (!continuation) {
-      for (const match of text.matchAll(/([_＿]{2,})(?:\s*[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)])?/g)) {
+      for (const match of text.matchAll(BLANK_RUN_RE)) {
         const start = match.index;
         const fullEnd = match.index + match[0].length;
         advanceSub(start);
@@ -1372,6 +1463,16 @@ function toAnchorNormRect(rectMm) {
   };
 }
 
+// Page-normalised rect: origin at the A4 logical page top-left, divided by 210/297 mm.
+function toPageNormRect(rectMm) {
+  return {
+    x: roundCoord4((Number(rectMm?.x) || 0) / 210),
+    y: roundCoord4((Number(rectMm?.y) || 0) / 297),
+    w: roundCoord4((Number(rectMm?.w) || 0) / 210),
+    h: roundCoord4((Number(rectMm?.h) || 0) / 297)
+  };
+}
+
 function buildAnchorsMmSpec() {
   return {
     markerSize: GRADING_ANCHOR_SIZE_MM,
@@ -1576,11 +1677,32 @@ function buildFallbackAnswerBoxMeta(entries, pageNo = 1) {
   return buildAnswerBoxFromGridOriginMm(entries, pageNo, GRADING_PAGE_MARGIN_SIDE_MM, 170);
 }
 
+// Additive per-blank page geometry (schemaVersion 2.1): page + mm + normRect + boxes.
+// Returns nothing when the blank could not be located, so old consumers see the old shape.
+function blankAnchorFields(blankAnchors, questionNo, blankIndex) {
+  if (!blankAnchors || typeof blankAnchors.get !== 'function') return {};
+  const anchor = blankAnchors.get(questionNo + ':' + blankIndex);
+  if (!anchor || !anchor.mm) return {};
+  const boxes = (anchor.boxes || []).map(box => ({
+    page: box.page,
+    mm: box.mm,
+    normRect: box.normRect
+  }));
+  const fields = {
+    page: anchor.page,
+    mm: anchor.mm,
+    normRect: anchor.normRect
+  };
+  if (boxes.length) fields.boxes = boxes;
+  return fields;
+}
+
 function buildGradingPack(edition, items, opts = {}) {
   const grading = edition?.grading || null;
   const studentIdDigits = normalizeStudentIdDigits(opts.studentIdDigits);
   const paperId = opts.paperId || '';
   const questionPages = opts.questionPages || null;
+  const blankAnchors = opts.blankAnchors || null;
   const pageCount = Number.isInteger(opts.pageCount) && opts.pageCount > 0 ? opts.pageCount : null;
   const generatedAt = opts.generatedAt || isoLocalTimestamp();
   const choiceEntries = collectChoiceBoxEntries(edition, items);
@@ -1672,7 +1794,8 @@ function buildGradingPack(edition, items, opts = {}) {
         index: i + 1,
         score: blankScore,
         accepted: buildBlankAcceptedList(effectiveSlot, fromRule),
-        rule_text: ruleText
+        rule_text: ruleText,
+        ...blankAnchorFields(blankAnchors, no, i + 1)
       };
     });
     const entry = {
@@ -2178,9 +2301,11 @@ async function prepareStudentFlowUnits(edition, items) {
       tier,
       manualTier: manual
     });
+    // Subjective answers: wrap every printed answer line so the pagination iframe can measure it.
+    const anchoredFace = isChoice ? face : annotateBlankAnchors(face, i + 1).html;
     const prefix = `${i + 1}．` + (qKind === 3 && rule ? `（${rule.points}分）` : '');
 
-    const chunks = splitQuestionHtmlChunks(face, isChoice);
+    const chunks = splitQuestionHtmlChunks(anchoredFace, isChoice);
     if (chunks.length > 1) {
       let leadSpan = 1;
       if (!chunkHasSubQuestion(chunks[0])) {
@@ -2212,7 +2337,7 @@ async function prepareStudentFlowUnits(edition, items) {
         item,
         prefix,
         faceHtml: face,
-        html: `<article class="q-item"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${face}</div></div></article>`
+        html: `<article class="q-item"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${anchoredFace}</div></div></article>`
       });
     }
 
@@ -2349,6 +2474,56 @@ function measureChoiceAnswerBoxInPage(doc, refPage, pageNo, choiceEntries) {
   };
 }
 
+// Measures every <span data-blank-q data-blank-i> answer line inside the pagination iframe and
+// returns Map "<questionNo>:<blankIndex>" -> { page, mm, normRect, boxes } in A4 page mm.
+// A long blank wrapped over two printed lines (or an underscore-only continuation line) keeps
+// one entry: its boxes are ordered by reading order and mm is the union frame on its first page.
+function measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
+  const out = new Map();
+  if (!doc || !refPage || !refBody || !Array.isArray(pages) || !pages.length) return out;
+  for (const p of pages) {
+    refBody.innerHTML = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
+    const pageRect = refPage.getBoundingClientRect();
+    if (!pageRect.width || !pageRect.height) continue;
+    const nodes = Array.from(refBody.querySelectorAll('[data-blank-q][data-blank-i]'));
+    for (const node of nodes) {
+      const qNo = Number(node.getAttribute('data-blank-q'));
+      const index = Number(node.getAttribute('data-blank-i'));
+      if (!qNo || !index) continue;
+      const isCont = node.getAttribute('data-blank-cont') === '1';
+      const rects = Array.from(node.getClientRects()).filter(r => r.width > 0.4 && r.height > 0.4);
+      if (!rects.length) continue;
+      const key = qNo + ':' + index;
+      let entry = out.get(key);
+      if (!entry) {
+        entry = { qNo, index, page: p.pageNo, boxes: [] };
+        out.set(key, entry);
+      }
+      for (const r of rects) {
+        const mm = {
+          x: roundMm2(((r.left - pageRect.left) / pageRect.width) * 210),
+          y: roundMm2(((r.top - pageRect.top) / pageRect.height) * 297),
+          w: roundMm2((r.width / pageRect.width) * 210),
+          h: roundMm2((r.height / pageRect.height) * 297)
+        };
+        entry.boxes.push({ page: p.pageNo, mm, normRect: toPageNormRect(mm), cont: isCont });
+      }
+    }
+  }
+  for (const entry of out.values()) {
+    entry.boxes.sort((a, b) => (a.page - b.page) || (a.mm.y - b.mm.y) || (a.mm.x - b.mm.x));
+    entry.page = entry.boxes[0].page;
+    const samePage = entry.boxes.filter(b => b.page === entry.page);
+    const minX = Math.min(...samePage.map(b => b.mm.x));
+    const minY = Math.min(...samePage.map(b => b.mm.y));
+    const maxX = Math.max(...samePage.map(b => b.mm.x + b.mm.w));
+    const maxY = Math.max(...samePage.map(b => b.mm.y + b.mm.h));
+    entry.mm = { x: roundMm2(minX), y: roundMm2(minY), w: roundMm2(maxX - minX), h: roundMm2(maxY - minY) };
+    entry.normRect = toPageNormRect(entry.mm);
+  }
+  return out;
+}
+
 async function paginateStudentPaper(edition, items, opts = {}) {
   const digits = normalizeStudentIdDigits(opts.studentIdDigits);
   const schoolHeader = String(opts.schoolHeader || '').trim();
@@ -2361,6 +2536,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       pages: [{ pageNo: 1, units }],
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
+      blankAnchors: new Map(),
       units
     };
   }
@@ -2415,6 +2591,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
         pages: [{ pageNo: 1, units }],
         questionPages: null,
         answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
+        blankAnchors: new Map(),
         units
       };
     }
@@ -2521,13 +2698,16 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       }
     }
 
-    return { pageCount: pages.length, pages, questionPages, answerBox, units };
+    const blankAnchors = measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, pages);
+
+    return { pageCount: pages.length, pages, questionPages, answerBox, blankAnchors, units };
   } catch {
     return {
       pageCount: null,
       pages: [{ pageNo: 1, units }],
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
+      blankAnchors: new Map(),
       units
     };
   } finally {
@@ -2900,7 +3080,8 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
       studentIdDigits: opts.studentIdDigits,
       pageCount: inspected.pageCount,
       questionPages: inspected.questionPages,
-      answerBox
+      answerBox,
+      blankAnchors: opts.blankAnchors
     });
   }
 
