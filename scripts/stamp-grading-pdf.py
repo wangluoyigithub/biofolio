@@ -330,6 +330,7 @@ struct StampSpec: Decodable {
     let outputPath: String
     let qrSizeMm: Double
     let quietModules: Int
+    let studentIdDigits: Int
     let pages: [PageQR]
 }
 
@@ -369,30 +370,78 @@ for i in 0..<totalPages {
     let anchorPt = 4.0 * mmToPt
     let pageNo = i + 1
 
-    // 8K folded booklet (4 logical pages/sheet): ensure page 5, 9, 13... has compact top student info header
+    // 8K folded booklet (4 logical pages/sheet): ensure page 5, 9, 13... has the compact top student info header
     // (Page 1 already carries the title-below student info + machine-readable ID boxes).
+    // 班级 / 姓名 keep blank fill lines; 学号 prints studentIdDigits 6mm boxes (same as page 1 / PDF direct export).
     if pageNo > 1 && pageNo % 4 == 1 {
         let topBandPt = 14.5 * mmToPt
         let topRect = CGRect(x: 0, y: hPt - topBandPt, width: wPt, height: topBandPt)
         let topText = page.selection(for: topRect)?.string ?? ""
         let hasTopHdr = topText.contains("班级") && topText.contains("姓名") && topText.contains("学号")
         if !hasTopHdr {
-            let hdrText = "班级：____________　　姓名：____________　　学号：____________"
             let font = NSFont(name: "Songti SC", size: 9.0) ?? NSFont.systemFont(ofSize: 9.0)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: NSColor(calibratedRed: 0.2, green: 0.2, blue: 0.2, alpha: 1.0)
             ]
-            let attrStr = NSAttributedString(string: hdrText, attributes: attrs)
-            let ctLine = CTLineCreateWithAttributedString(attrStr)
-            let lineW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            func textWidth(_ s: String) -> CGFloat {
+                let a = NSAttributedString(string: s, attributes: attrs)
+                return CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(a), nil, nil, nil))
+            }
+            func drawHdrText(_ s: String, at x: CGFloat) {
+                let a = NSAttributedString(string: s, attributes: attrs)
+                let line = CTLineCreateWithAttributedString(a)
+                ctx.textPosition = CGPoint(x: x, y: hPt - 10.35 * mmToPt)
+                CTLineDraw(line, ctx)
+            }
+            let digits = max(1, min(16, spec.studentIdDigits))
+            let boxW = 6.0 * mmToPt
+            let boxGap = 1.8 * mmToPt
+            let fillW = 24.0 * mmToPt
+            let lineGap = 6.0 * mmToPt
+            let label1 = "班级："
+            let label2 = "姓名："
+            let label3 = "学号："
+            let w1 = textWidth(label1)
+            let w2 = textWidth(label2)
+            let w3 = textWidth(label3)
+            let totalW = w1 + fillW + lineGap + w2 + fillW + lineGap + w3
+                + CGFloat(digits) * boxW + CGFloat(digits - 1) * boxGap
+            var cursor = (wPt - totalW) * 0.5
+
             ctx.saveGState()
             ctx.textMatrix = .identity
-            ctx.textPosition = CGPoint(x: (wPt - lineW) * 0.5, y: hPt - 9.8 * mmToPt)
-            CTLineDraw(ctLine, ctx)
+            drawHdrText(label1, at: cursor)
+            cursor += w1
+            ctx.setStrokeColor(CGColor(red: 0.2, green: 0.2, blue: 0.2, alpha: 1.0))
+            ctx.setLineWidth(0.6)
+            ctx.move(to: CGPoint(x: cursor, y: hPt - 10.9 * mmToPt))
+            ctx.addLine(to: CGPoint(x: cursor + fillW, y: hPt - 10.9 * mmToPt))
+            ctx.strokePath()
+            cursor += fillW + lineGap
+            drawHdrText(label2, at: cursor)
+            cursor += w2
+            ctx.setLineWidth(0.6)
+            ctx.move(to: CGPoint(x: cursor, y: hPt - 10.9 * mmToPt))
+            ctx.addLine(to: CGPoint(x: cursor + fillW, y: hPt - 10.9 * mmToPt))
+            ctx.strokePath()
+            cursor += fillW + lineGap
+            drawHdrText(label3, at: cursor)
+            cursor += w3
+
+            // 0.35mm border stroked inside a 6mm x 6mm frame, same as .id-box (border-box) in HTML.
+            let boxInset = 0.175 * mmToPt
+            ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1.0))
+            ctx.setLineWidth(0.35 * mmToPt)
+            for i in 0..<digits {
+                let bx = cursor + CGFloat(i) * (boxW + boxGap)
+                ctx.stroke(CGRect(x: bx + boxInset, y: hPt - 12.0 * mmToPt + boxInset,
+                                  width: boxW - 2 * boxInset, height: boxW - 2 * boxInset))
+            }
+
             ctx.setStrokeColor(CGColor(red: 0.6, green: 0.6, blue: 0.6, alpha: 1.0))
             ctx.setLineWidth(0.5)
-            let ruleY = hPt - 11.4 * mmToPt
+            let ruleY = hPt - 12.85 * mmToPt
             ctx.move(to: CGPoint(x: 15.0 * mmToPt, y: ruleY))
             ctx.addLine(to: CGPoint(x: wPt - 15.0 * mmToPt, y: ruleY))
             ctx.strokePath()
@@ -574,9 +623,11 @@ def stamp_pdf(
     qr_size_mm: float = 15.0,
     quiet: int = 0,
     update_pack: Path | None = None,
+    student_id_digits: int = 4,
 ) -> int:
     if not input_pdf.is_file():
         raise FileNotFoundError(f"Input PDF not found: {input_pdf}")
+    normalized_digits = max(1, min(16, int(student_id_digits)))
     pages_spec = []
     for p in range(1, 65):
         code = f"BF:{paper_id}:{p}"
@@ -595,6 +646,7 @@ def stamp_pdf(
                     "outputPath": str(output_pdf.resolve()),
                     "qrSizeMm": qr_size_mm,
                     "quietModules": quiet,
+                    "studentIdDigits": normalized_digits,
                     "pages": pages_spec,
                 }
             ),
@@ -632,8 +684,18 @@ def main() -> int:
     ap.add_argument("--paper-id", required=True, help="10-char paper_id (matches grading pack JSON)")
     ap.add_argument("--qr-mm", type=float, default=15.0, help="Footer QR size in mm (default: 15.0 -> 13.1mm on 260x368 8K)")
     ap.add_argument("--update-pack", type=Path, default=None, help="Optional grading pack JSON to update via BFGRID0 anchor")
+    ap.add_argument("--student-id-digits", type=int, default=4, help="学号方框个数 for the page 5/9/13… top info header (default: 4)")
     args = ap.parse_args()
-    stamp_pdf(args.input_pdf, args.output_pdf, args.paper_id.strip(), qr_size_mm=args.qr_mm, update_pack=args.update_pack)
+    if not 1 <= args.student_id_digits <= 16:
+        ap.error("--student-id-digits must be an integer between 1 and 16")
+    stamp_pdf(
+        args.input_pdf,
+        args.output_pdf,
+        args.paper_id.strip(),
+        qr_size_mm=args.qr_mm,
+        update_pack=args.update_pack,
+        student_id_digits=args.student_id_digits,
+    )
     return 0
 
 

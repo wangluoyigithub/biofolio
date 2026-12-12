@@ -23,6 +23,13 @@ const GRADING_BODY_HEIGHT_MM = 261;  // 297 - 14 - 22
 const GRADING_FOOTER_QR_BOTTOM_MM = 5.0;
 const GRADING_FOOTER_QR_X_MM = 180.0; // 210 - 15 - 15 (right-aligned to 180mm body)
 const GRADING_FOOTER_QR_Y_MM = 277.0; // 297 - 5.0 - 15
+// Student ID box geometry shared by page 1 (.student-bar), the page 5/9/13 top info header
+// (HTML / 300 DPI PNG / DOCX IF field) and the grading pack student_id_boxes coordinates.
+const GRADING_ID_BOX_MM = 6;          // 6mm x 6mm printed box, same on every sheet
+const GRADING_ID_BOX_GAP_MM = 1.8;    // narrow gap between adjacent boxes
+const SHEET_STUDENT_HDR_TOP_MM = 6;   // header top edge, same as the 4mm corner anchor band
+const SHEET_STUDENT_HDR_H_MM = 7;     // header height: bottom edge at 13mm, inside the 14mm top margin
+const SHEET_STUDENT_HDR_FILL_MM = 24; // 班级 / 姓名 blank line width, unchanged
 
 const GRADING_IMG_TIER_LIMITS = {
   choice: { maxW: 95, maxH: 48 },
@@ -1697,12 +1704,24 @@ function blankAnchorFields(blankAnchors, questionNo, blankIndex) {
   return fields;
 }
 
+// Additive whole-question frames (schemaVersion 2.1): one entry per printed page the question
+// spans, ordered page→y, each the bounding rect of the whole question (number + stem + figures +
+// answer lines) in A4 page millimetres. Returns [] when the question could not be located.
+function questionBoxFields(questionBoxes, qIndex) {
+  if (!questionBoxes || typeof questionBoxes.get !== 'function') return [];
+  const list = questionBoxes.get(qIndex);
+  if (!Array.isArray(list) || !list.length) return [];
+  return list.map(box => ({ page: box.page, mm: box.mm, normRect: box.normRect }));
+}
+
 function buildGradingPack(edition, items, opts = {}) {
   const grading = edition?.grading || null;
   const studentIdDigits = normalizeStudentIdDigits(opts.studentIdDigits);
   const paperId = opts.paperId || '';
   const questionPages = opts.questionPages || null;
   const blankAnchors = opts.blankAnchors || null;
+  const questionBoxes = opts.questionBoxes || null;
+  const studentIdBoxes = Array.isArray(opts.studentIdBoxes) ? opts.studentIdBoxes : null;
   const pageCount = Number.isInteger(opts.pageCount) && opts.pageCount > 0 ? opts.pageCount : null;
   const generatedAt = opts.generatedAt || isoLocalTimestamp();
   const choiceEntries = collectChoiceBoxEntries(edition, items);
@@ -1775,6 +1794,8 @@ function buildGradingPack(edition, items, opts = {}) {
       };
       if (!parsed.aligned || !parsed.elements.length) entry.rule_text = note;
       if (rawAnswerText) entry.reference_answer = rawAnswerText;
+      const drawingBoxes = questionBoxFields(questionBoxes, idx);
+      if (drawingBoxes.length) entry.question_boxes = drawingBoxes;
       return entry;
     }
 
@@ -1807,6 +1828,8 @@ function buildGradingPack(edition, items, opts = {}) {
     };
     if (note && !parsed.aligned) entry.rule_text = note;
     if (rawAnswerText) entry.reference_answer = rawAnswerText;
+    const blankQuestionBoxes = questionBoxFields(questionBoxes, idx);
+    if (blankQuestionBoxes.length) entry.question_boxes = blankQuestionBoxes;
     return entry;
   });
 
@@ -1868,6 +1891,9 @@ function buildGradingPack(edition, items, opts = {}) {
     },
     answer_box: answerBox,
     objectiveAnswerGrid,
+    ...(studentIdBoxes && studentIdBoxes.length
+      ? { student_id_boxes: studentIdBoxes.map(box => ({ page: box.page, mm: box.mm, normRect: box.normRect })) }
+      : {}),
     questions
   };
 }
@@ -1882,9 +1908,11 @@ body { font: 12pt/1.45 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Ro
 .grading-sheet { width: 210mm; height: 297mm; padding: 14mm 15mm 22mm 15mm; display: flex; flex-direction: column; overflow: hidden; page-break-after: always; break-after: page; position: relative; background: #fff; }
 .grading-sheet:last-child { page-break-after: auto; break-after: auto; }
 .hdr-school { flex: none; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1.2mm; margin-bottom: 2mm; border-bottom: 0.5pt solid #999; text-align: center; }
-.sheet-student-hdr { position: absolute; top: 6mm; left: 15mm; right: 15mm; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1mm; border-bottom: 0.5pt solid #999; text-align: center; white-space: nowrap; z-index: 4; }
-.sheet-student-hdr .hdr-fill { display: inline-block; width: 24mm; border-bottom: 0.6pt solid #333; margin-right: 6mm; transform: translateY(-0.5mm); }
-.sheet-student-hdr .hdr-fill:last-child { margin-right: 0; }
+.sheet-student-hdr { position: absolute; top: ${SHEET_STUDENT_HDR_TOP_MM}mm; left: 15mm; right: 15mm; height: ${SHEET_STUDENT_HDR_H_MM}mm; font-size: 9pt; color: #333; line-height: 1.05; padding-bottom: 0.3mm; border-bottom: 0.5pt solid #999; text-align: center; white-space: nowrap; z-index: 4; }
+.sheet-student-hdr .hdr-fill { display: inline-block; width: ${SHEET_STUDENT_HDR_FILL_MM}mm; border-bottom: 0.6pt solid #333; margin-right: 6mm; transform: translateY(-0.5mm); }
+.sheet-student-hdr .hdr-id-group { display: inline-flex; align-items: center; vertical-align: middle; }
+.sheet-student-hdr .id-box-group { display: inline-flex; align-items: center; gap: ${GRADING_ID_BOX_GAP_MM}mm; vertical-align: middle; }
+.sheet-student-hdr .hdr-id-label { vertical-align: middle; }
 .sheet-content { flex: 1; min-height: 0; overflow: hidden; }
 .sheet-stamp { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
 .reg-mark { position: absolute; width: 4mm; height: 4mm; background: #000; }
@@ -1904,9 +1932,9 @@ body { font: 12pt/1.45 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Ro
 .student-bar.two-row { flex-direction: column; gap: 2mm; }
 .student-fields { display: inline-flex; align-items: baseline; gap: 5.5mm; }
 .fill-line { display: inline-block; width: 23mm; border-bottom: 0.7pt solid #111; transform: translateY(-0.6mm); }
-.id-box-group { display: inline-flex; align-items: center; gap: 1.8mm; }
+.id-box-group { display: inline-flex; align-items: center; gap: ${GRADING_ID_BOX_GAP_MM}mm; }
 .id-label { margin-right: 0.5mm; }
-.id-box { display: inline-block; width: 6mm; height: 6mm; border: 0.35mm solid #000; background: #fff; }
+.id-box { display: inline-block; width: ${GRADING_ID_BOX_MM}mm; height: ${GRADING_ID_BOX_MM}mm; border: 0.35mm solid #000; background: #fff; }
 .section-head { margin: 6pt 0 3pt; font-size: 12pt; font-weight: 700; font-family: "Kaiti SC", "KaiTi", "STKaiti", serif; }
 .q-item { margin: 0 0 4.5pt; }
 .q-item.q-part-head { margin-bottom: 1.5pt; }
@@ -2325,7 +2353,7 @@ async function prepareStudentFlowUnits(edition, items) {
           item,
           prefix: ci === 0 ? prefix : '',
           faceHtml: ci === 0 ? face : '',
-          html: `<article class="${cls}">${inner}</article>`
+          html: `<article class="${cls}" data-qi="${i}">${inner}</article>`
         });
       }
     } else {
@@ -2337,7 +2365,7 @@ async function prepareStudentFlowUnits(edition, items) {
         item,
         prefix,
         faceHtml: face,
-        html: `<article class="q-item"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${anchoredFace}</div></div></article>`
+        html: `<article class="q-item" data-qi="${i}"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${anchoredFace}</div></div></article>`
       });
     }
 
@@ -2474,17 +2502,34 @@ function measureChoiceAnswerBoxInPage(doc, refPage, pageNo, choiceEntries) {
   };
 }
 
-// Measures every <span data-blank-q data-blank-i> answer line inside the pagination iframe and
-// returns Map "<questionNo>:<blankIndex>" -> { page, mm, normRect, boxes } in A4 page mm.
-// A long blank wrapped over two printed lines (or an underscore-only continuation line) keeps
-// one entry: its boxes are ordered by reading order and mm is the union frame on its first page.
-function measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
+// Measures, inside the existing pagination iframe, the objects the grading pack needs:
+//   1. every <span data-blank-q data-blank-i> answer line -> Map "<questionNo>:<blankIndex>"
+//      { page, mm, normRect, boxes }. A long blank wrapped over two printed lines (or an
+//      underscore-only continuation line) keeps one entry: its boxes are ordered by reading order
+//      and mm is the union frame on its first page.
+//   2. every <article data-qi> block -> Map qIndex -> [{ page, mm, normRect }] ordered page→y, one
+//      union frame per page covering the whole question (number + stem + figures + answer lines).
+//   3. page 1 student-bar ID boxes -> [{ page, mm, normRect }] left to right.
+// All three use the A4 logical page top-left as origin in millimetres (normRect = mm ÷ 210/297,
+// the same frame as questions[].blanks[].mm from BIO-009, NOT the 4-corner toAnchorNormRect frame).
+function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
   const out = new Map();
-  if (!doc || !refPage || !refBody || !Array.isArray(pages) || !pages.length) return out;
+  const questionBoxes = new Map();
+  const studentIdBoxes = [];
+  const empty = { blankAnchors: out, questionBoxes, studentIdBoxes };
+  if (!doc || !refPage || !refBody || !Array.isArray(pages) || !pages.length) return empty;
+  const toMm = (pageRect, r) => ({
+    x: roundMm2(((r.left - pageRect.left) / pageRect.width) * 210),
+    y: roundMm2(((r.top - pageRect.top) / pageRect.height) * 297),
+    w: roundMm2((r.width / pageRect.width) * 210),
+    h: roundMm2((r.height / pageRect.height) * 297)
+  });
   for (const p of pages) {
     refBody.innerHTML = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
     const pageRect = refPage.getBoundingClientRect();
     if (!pageRect.width || !pageRect.height) continue;
+
+    // 1. answer lines (BIO-009 per-blank coordinates)
     const nodes = Array.from(refBody.querySelectorAll('[data-blank-q][data-blank-i]'));
     for (const node of nodes) {
       const qNo = Number(node.getAttribute('data-blank-q'));
@@ -2509,6 +2554,68 @@ function measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, page
         entry.boxes.push({ page: p.pageNo, mm, normRect: toPageNormRect(mm), cont: isCont });
       }
     }
+
+    // 2. whole-question frames on this page: tight ink extents of every <article data-qi> chunk of
+    // the question (text line boxes from a Range, plus figures/tables), unioned across chunks.
+    const byQi = new Map();
+    const absorb = (qi, r) => {
+      if (!(r.width > 0.4) || !(r.height > 0.4)) return;
+      const prev = byQi.get(qi);
+      if (!prev) {
+        byQi.set(qi, { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      } else {
+        prev.left = Math.min(prev.left, r.left);
+        prev.top = Math.min(prev.top, r.top);
+        prev.right = Math.max(prev.right, r.right);
+        prev.bottom = Math.max(prev.bottom, r.bottom);
+      }
+    };
+    for (const el of Array.from(refBody.querySelectorAll('[data-qi]'))) {
+      const qi = Number(el.getAttribute('data-qi'));
+      if (!Number.isInteger(qi) || qi < 0) continue;
+      // Per text-node ranges give the tight per-line ink boxes (a range over the whole block would
+      // just report the 180mm block box); figures and tables are absorbed separately.
+      const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let tn = walker.nextNode();
+      while (tn) {
+        if ((tn.nodeValue || '').trim()) {
+          const range = doc.createRange();
+          range.selectNodeContents(tn);
+          for (const r of Array.from(range.getClientRects())) absorb(qi, r);
+        }
+        tn = walker.nextNode();
+      }
+      for (const node of Array.from(el.querySelectorAll('img, table'))) {
+        absorb(qi, node.getBoundingClientRect());
+      }
+      // A chunk with an empty leading line still owns its block box, so never lose the question.
+      if (!byQi.has(qi)) {
+        const box = el.getBoundingClientRect();
+        if (box.width > 0.4 && box.height > 0.4) {
+          byQi.set(qi, { left: box.left, top: box.top, right: box.right, bottom: box.bottom });
+        }
+      }
+    }
+    for (const [qi, u] of byQi) {
+      const mm = {
+        x: roundMm2(((u.left - pageRect.left) / pageRect.width) * 210),
+        y: roundMm2(((u.top - pageRect.top) / pageRect.height) * 297),
+        w: roundMm2(((u.right - u.left) / pageRect.width) * 210),
+        h: roundMm2(((u.bottom - u.top) / pageRect.height) * 297)
+      };
+      if (!(mm.w > 0) || !(mm.h > 0)) continue;
+      if (!questionBoxes.has(qi)) questionBoxes.set(qi, []);
+      questionBoxes.get(qi).push({ page: p.pageNo, mm, normRect: toPageNormRect(mm) });
+    }
+
+    // 3. page 1 student-bar ID boxes (same 6mm boxes the header repeats on page 5/9/13…)
+    if (p.pageNo === 1) {
+      for (const el of Array.from(refBody.querySelectorAll('.student-bar .id-box'))) {
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 0.4) || !(r.height > 0.4)) continue;
+        studentIdBoxes.push({ page: 1, mm: toMm(pageRect, r) });
+      }
+    }
   }
   for (const entry of out.values()) {
     entry.boxes.sort((a, b) => (a.page - b.page) || (a.mm.y - b.mm.y) || (a.mm.x - b.mm.x));
@@ -2521,7 +2628,12 @@ function measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, page
     entry.mm = { x: roundMm2(minX), y: roundMm2(minY), w: roundMm2(maxX - minX), h: roundMm2(maxY - minY) };
     entry.normRect = toPageNormRect(entry.mm);
   }
-  return out;
+  for (const list of questionBoxes.values()) {
+    list.sort((a, b) => (a.page - b.page) || (a.mm.y - b.mm.y) || (a.mm.x - b.mm.x));
+  }
+  studentIdBoxes.sort((a, b) => (a.page - b.page) || (a.mm.x - b.mm.x) || (a.mm.y - b.mm.y));
+  for (const box of studentIdBoxes) box.normRect = toPageNormRect(box.mm);
+  return { blankAnchors: out, questionBoxes, studentIdBoxes };
 }
 
 async function paginateStudentPaper(edition, items, opts = {}) {
@@ -2537,6 +2649,8 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
       blankAnchors: new Map(),
+      questionBoxes: new Map(),
+      studentIdBoxes: [],
       units
     };
   }
@@ -2698,9 +2812,18 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       }
     }
 
-    const blankAnchors = measureStudentBlankAnchorsInPages(doc, refPage, refBody, leadHtml, pages);
+    const anchors = measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages);
 
-    return { pageCount: pages.length, pages, questionPages, answerBox, blankAnchors, units };
+    return {
+      pageCount: pages.length,
+      pages,
+      questionPages,
+      answerBox,
+      blankAnchors: anchors.blankAnchors,
+      questionBoxes: anchors.questionBoxes,
+      studentIdBoxes: anchors.studentIdBoxes,
+      units
+    };
   } catch {
     return {
       pageCount: null,
@@ -2708,6 +2831,8 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
       blankAnchors: new Map(),
+      questionBoxes: new Map(),
+      studentIdBoxes: [],
       units
     };
   } finally {
@@ -2733,8 +2858,13 @@ function buildGradingStampOverlayHtml(paperId, pageNo, totalPages) {
   </div>`;
 }
 
-function buildSheetStudentHeaderHtml() {
-  return `<div class="sheet-student-hdr">班级：<span class="hdr-fill"></span>姓名：<span class="hdr-fill"></span>学号：<span class="hdr-fill"></span></div>`;
+// Page 5/9/13… (first logical page of every 8K physical sheet) top info header.
+// 班级 / 姓名 keep their blank fill lines; 学号 prints the same number of 6mm boxes as page 1
+// (studentIdDigits, default 4) so the scanned ID can be read the same way on every sheet.
+function buildSheetStudentHeaderHtml(studentIdDigits) {
+  const digits = normalizeStudentIdDigits(studentIdDigits);
+  const boxes = Array.from({ length: digits }, () => '<span class="id-box"></span>').join('');
+  return `<div class="sheet-student-hdr">班级：<span class="hdr-fill"></span>姓名：<span class="hdr-fill"></span><span class="hdr-id-group"><span class="hdr-id-label">学号：</span><span class="id-box-group">${boxes}</span></span></div>`;
 }
 
 async function buildGradingPrintHtml(edition, items, opts = {}) {
@@ -2749,7 +2879,7 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
   const totalPages = layout.pages.length;
   const leadHtml = buildStudentLeadHtml(edition, items, digits);
   const hdrHtml = schoolHeader ? `<div class="hdr-school">${escapeDoc(schoolHeader)}</div>` : '';
-  const studentHdrHtml = buildSheetStudentHeaderHtml();
+  const studentHdrHtml = buildSheetStudentHeaderHtml(digits);
 
   const stampedSheets = layout.pages.map(p => {
     const bodyHtml = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
@@ -2869,10 +2999,32 @@ async function extractAnswerGridProbeFromPdfDoc(pdfDoc) {
   return null;
 }
 
-async function renderSheetStudentHeaderPngBytes() {
+// Renders the page 5/9/13… top info header as a 300 DPI PNG for PDF sealing (browser + CLI paths).
+// Must stay visually identical to .sheet-student-hdr: 班级 / 姓名 blank fill lines + N 6mm 学号 boxes.
+function layoutSheetStudentHeaderMm(studentIdDigits, measurer) {
+  const digits = normalizeStudentIdDigits(studentIdDigits);
+  const labelKinds = ['班级：', '姓名：'];
+  const idLabel = '学号：';
+  const lineGap = 6;      // .hdr-fill margin-right
+  const segs = [];
+  let x = 0;
+  const text = (t, w, kind) => { segs.push({ kind: kind || 'text', text: t, x, w }); x += w; };
+  const fill = () => { segs.push({ kind: 'fill', x, w: SHEET_STUDENT_HDR_FILL_MM }); x += SHEET_STUDENT_HDR_FILL_MM + lineGap; };
+  const labelW = measurer(idLabel);
+  for (const label of labelKinds) { text(label, measurer(label)); fill(); }
+  text(idLabel, labelW);
+  for (let i = 0; i < digits; i++) {
+    if (i > 0) x += GRADING_ID_BOX_GAP_MM;
+    segs.push({ kind: 'box', x, w: GRADING_ID_BOX_MM });
+    x += GRADING_ID_BOX_MM;
+  }
+  return { segs, widthMm: x };
+}
+
+async function renderSheetStudentHeaderPngBytes(studentIdDigits) {
   if (typeof document === 'undefined') return null;
   const dpi = 300;
-  const wMm = 180.0, hMm = 5.4;
+  const wMm = 180.0, hMm = SHEET_STUDENT_HDR_H_MM;
   const pxPerMm = dpi / 25.4;
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(wMm * pxPerMm);
@@ -2884,8 +3036,32 @@ async function renderSheetStudentHeaderPngBytes() {
   ctx.font = `${fontPx}px "Songti SC", "SimSun", "Noto Serif CJK SC", serif`;
   ctx.fillStyle = '#333333';
   ctx.textBaseline = 'middle';
-  ctx.textAlign = 'center';
-  ctx.fillText(SHEET_STUDENT_HEADER_WORD_TEXT, canvas.width / 2, canvas.height * 0.42);
+  ctx.textAlign = 'left';
+  const mm = v => v * pxPerMm;
+  const layout = layoutSheetStudentHeaderMm(studentIdDigits, t => ctx.measureText(t).width / pxPerMm);
+  const startX = mm(Math.max(0, (wMm - layout.widthMm) / 2));
+  const boxTopMm = 0; // image is drawn at 6mm, so the boxes sit at exactly 6mm..12mm like the HTML
+  const textCenterMm = boxTopMm + GRADING_ID_BOX_MM / 2;
+  const fillY = mm(textCenterMm + 1.2);   // blank underline, mirrors .hdr-fill border-bottom
+  for (const seg of layout.segs) {
+    const segX = startX + mm(seg.x);
+    if (seg.kind === 'text') {
+      ctx.fillText(seg.text, segX, mm(textCenterMm));
+    } else if (seg.kind === 'fill') {
+      ctx.strokeStyle = '#333333';
+      ctx.lineWidth = Math.max(1, (0.6 / 72.0) * dpi);
+      ctx.beginPath();
+      ctx.moveTo(segX, fillY);
+      ctx.lineTo(segX + mm(seg.w), fillY);
+      ctx.stroke();
+    } else {
+      const boxPx = mm(seg.w);
+      const strokePx = Math.max(1, mm(0.35));
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = strokePx;
+      ctx.strokeRect(segX + strokePx / 2, mm(boxTopMm) + strokePx / 2, boxPx - strokePx, boxPx - strokePx);
+    }
+  }
   ctx.strokeStyle = '#999999';
   ctx.lineWidth = Math.max(1, (0.5 / 72.0) * dpi);
   const lineY = canvas.height - ctx.lineWidth;
@@ -2927,7 +3103,7 @@ async function stampPdfVectorWithPdfLib(pdfBytes, opts = {}) {
   let embeddedStudentHdrImg = null;
   const needsStampStudentHdr = pages.some((_, idx) => ((idx + 1) > 1 && (idx + 1) % 4 === 1) && !hasTopStudentHdr[idx]);
   if (needsStampStudentHdr) {
-    const hdrPng = await renderSheetStudentHeaderPngBytes();
+    const hdrPng = await renderSheetStudentHeaderPngBytes(opts.studentIdDigits);
     if (hdrPng) embeddedStudentHdrImg = await pdfDoc.embedPng(hdrPng);
   }
 
@@ -2942,9 +3118,9 @@ async function stampPdfVectorWithPdfLib(pdfBytes, opts = {}) {
     if (pageNo > 1 && (pageNo % 4 === 1) && !hasTopStudentHdr[i] && embeddedStudentHdrImg) {
       page.drawImage(embeddedStudentHdrImg, {
         x: 15.0 * mmToPt,
-        y: hPt - 11.4 * mmToPt,
+        y: hPt - (SHEET_STUDENT_HDR_TOP_MM + SHEET_STUDENT_HDR_H_MM) * mmToPt,
         width: 180.0 * mmToPt,
-        height: 5.4 * mmToPt
+        height: SHEET_STUDENT_HDR_H_MM * mmToPt
       });
     }
 
@@ -3061,6 +3237,7 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
 
   const stampedPdfBytes = await stampPdfVectorWithPdfLib(pdfBytes, {
     paperId,
+    studentIdDigits: opts.studentIdDigits,
     hasCenterPageNo: inspected.hasCenterPageNo,
     hasTopStudentHdr: inspected.hasTopStudentHdr
   });
@@ -3081,7 +3258,9 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
       pageCount: inspected.pageCount,
       questionPages: inspected.questionPages,
       answerBox,
-      blankAnchors: opts.blankAnchors
+      blankAnchors: opts.blankAnchors,
+      questionBoxes: opts.questionBoxes,
+      studentIdBoxes: opts.studentIdBoxes
     });
   }
 
@@ -3466,26 +3645,54 @@ function buildCornerAnchorRunXml(idBase, name, xEmu, yEmu, relId) {
 }
 
 const SHEET_STUDENT_HEADER_WORD_TEXT = '班级：____________　　姓名：____________　　学号：____________';
+const SHEET_STUDENT_HEADER_WORD_LABEL = '班级：____________　　姓名：____________　　学号：';
+// lib/LO lays the header text out from the header distance. The 17pt box glyphs need ~2.8mm more
+// line height than the old 9pt text, which makes LibreOffice shrink the body area (body text drifts
+// ~2.9mm down and page breaks move). Header distance is therefore 3mm and every header run is
+// dropped 8pt (2.82mm) so Word still puts the printed info header at 6mm..13mm, with the body at 14mm.
+const SHEET_STUDENT_HDR_WORD_HEADER_DXA = '170';
+const SHEET_STUDENT_HDR_WORD_RUN_DROP = '<w:position w:val="-16"/>';
 
-function buildMod4ConditionalStudentHdrXml() {
-  // Native Word IF fields for pages 5, 9, 13, 17, 21 (8K 4-pages/sheet; Page 1 uses header_bf_first.xml).
-  // Renders cleanly in MS Word; LibreOffice renders empty (zero stray text) and PDF sealing stamps pageNo % 4 === 1.
-  const rPr = '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/><w:color w:val="333333"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>';
-  const textEsc = escapeXmlText(SHEET_STUDENT_HEADER_WORD_TEXT);
-  const fields = [5, 9, 13, 17, 21].map(p =>
-    `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
+// Word cannot draw a 6mm square with a table inside an IF field result, so the 学号 boxes are
+// printed as U+25A1 glyphs at 17pt (17pt = 6mm in 宋体) with 1.8mm letter spacing, i.e. the same
+// size and gap as .id-box / .id-box-group on page 1 and in the PDF direct export.
+function buildStudentIdBoxGlyphText(studentIdDigits) {
+  return '□'.repeat(normalizeStudentIdDigits(studentIdDigits));
+}
+
+// One `IF { PAGE } = p "<text>" ""` field whose cached (on-disk) result stays EMPTY, exactly like
+// the pre-BIO-010 header text field: MS Word recomputes it and shows `text` on page p only, while
+// LibreOffice renders the cached result verbatim, so it stays blank (the PDF sealing pass then
+// stamps the 300 DPI header on pageNo % 4 === 1). Putting the label or the box glyphs in the
+// cached result would make LibreOffice print one copy per condition on every page.
+function buildMod4ConditionalFieldXml(condition, text, rPr) {
+  const textEsc = escapeXmlText(text);
+  return `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
     `<w:r>${rPr}<w:instrText xml:space="preserve"> IF </w:instrText></w:r>` +
     `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
     `<w:r>${rPr}<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>` +
     `<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r>` +
     `<w:r>${rPr}<w:t>2</w:t></w:r>` +
     `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>` +
-    `<w:r>${rPr}<w:instrText xml:space="preserve"> = ${p} "${textEsc}" "" </w:instrText></w:r>` +
+    `<w:r>${rPr}<w:instrText xml:space="preserve"> = ${condition} "${textEsc}" "" </w:instrText></w:r>` +
     `<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r>` +
-    `<w:r>${rPr}<w:t></w:t></w:r>` +
-    `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>`
+    `<w:r>${rPr}<w:t xml:space="preserve"></w:t></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>`;
+}
+
+function buildMod4ConditionalStudentHdrXml(studentIdDigits) {
+  // Native Word IF fields for pages 5, 9, 13, 17, 21 (8K 4-pages/sheet; Page 1 uses header_bf_first.xml).
+  // 班级 / 姓名 keep the original 9pt text field; 学号 gets a second field carrying studentIdDigits
+  // U+25A1 glyphs at 17pt (17pt = 6mm in 宋体) with 1.8mm letter spacing, matching .id-box.
+  const rPr = '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/><w:color w:val="333333"/><w:sz w:val="18"/><w:szCs w:val="18"/>' + SHEET_STUDENT_HDR_WORD_RUN_DROP + '</w:rPr>';
+  const rPrBox = '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/><w:color w:val="333333"/><w:spacing w:val="102"/><w:sz w:val="34"/><w:szCs w:val="34"/>' + SHEET_STUDENT_HDR_WORD_RUN_DROP + '</w:rPr>';
+  const glyphs = buildStudentIdBoxGlyphText(studentIdDigits);
+  const fields = [5, 9, 13, 17, 21].map(p =>
+    buildMod4ConditionalFieldXml(String(p), SHEET_STUDENT_HEADER_WORD_LABEL, rPr) +
+    buildMod4ConditionalFieldXml(String(p), glyphs, rPrBox)
   ).join('');
-  return `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="0" w:line="210" w:lineRule="exact"/></w:pPr>${fields}</w:p>`;
+  // 18pt exact line (6.35mm) fits the 17pt box glyphs and keeps the whole info header inside 8mm.
+  return `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="exact"/></w:pPr>${fields}</w:p>`;
 }
 
 function buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu = null, opts = {}) {
@@ -3504,9 +3711,9 @@ function buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu = null, opts = {}
   const schoolLines = String(schoolHeader || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   const allLines = includeStudentBar ? [...schoolLines, SHEET_STUDENT_HEADER_WORD_TEXT] : schoolLines;
   const hdrParas = allLines.length
-    ? allLines.map((line, i) => `<w:p><w:pPr><w:jc w:val="center"/>${i === allLines.length - 1 ? '<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="2" w:color="999999"/></w:pBdr>' : ''}<w:spacing w:before="0" w:after="0" w:line="210" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/><w:color w:val="333333"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">${escapeXmlText(line)}</w:t></w:r></w:p>`).join('')
+    ? allLines.map((line, i) => `<w:p><w:pPr><w:jc w:val="center"/>${i === allLines.length - 1 ? '<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="2" w:color="999999"/></w:pBdr>' : ''}<w:spacing w:before="0" w:after="0" w:line="210" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/><w:color w:val="333333"/><w:sz w:val="18"/><w:szCs w:val="18"/>${SHEET_STUDENT_HDR_WORD_RUN_DROP}</w:rPr><w:t xml:space="preserve">${escapeXmlText(line)}</w:t></w:r></w:p>`).join('')
     : '';
-  const mod4Para = (!includeStudentBar && includeMod4StudentField) ? buildMod4ConditionalStudentHdrXml() : '';
+  const mod4Para = (!includeStudentBar && includeMod4StudentField) ? buildMod4ConditionalStudentHdrXml(opts.studentIdDigits) : '';
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
@@ -3601,7 +3808,10 @@ async function configureSingleSectionGradingWord(docxBlob, opts) {
   pgMar.setAttributeNS(wNs, 'w:bottom', String(minBottomDxa));
   pgMar.setAttributeNS(wNs, 'w:left', '850');  // 15mm
   pgMar.setAttributeNS(wNs, 'w:right', '850'); // 15mm -> 180mm (10206 dxa) body width
-  pgMar.setAttributeNS(wNs, 'w:header', '340');
+  // Header distance 170 dxa (3mm) instead of 340 (6mm) keeps LibreOffice from shrinking the body
+  // area for the taller 17pt 学号 box glyphs (see SHEET_STUDENT_HDR_WORD_RUN_DROP); the header
+  // runs are dropped back by the same amount so Word still prints the info header at 6mm.
+  pgMar.setAttributeNS(wNs, 'w:header', SHEET_STUDENT_HDR_WORD_HEADER_DXA);
   pgMar.setAttributeNS(wNs, 'w:footer', '283');
 
   for (const dg of Array.from(finalSectPr.children).filter(n => n.localName === 'docGrid')) {
@@ -3636,7 +3846,7 @@ async function configureSingleSectionGradingWord(docxBlob, opts) {
   // - Pages 2..N use default header (header_bf.xml) with Word IF fields for pages 5, 9, 13... (and PDF sealing stamps pageNo > 1 && pageNo % 4 === 1)
   zip.file('word/header_bf_first.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: false }));
   zip.file('word/_rels/header_bf_first.xml.rels', headerAnchorRels);
-  zip.file('word/header_bf.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: false, includeMod4StudentField: true }));
+  zip.file('word/header_bf.xml', buildSingleSectionHeaderXml(schoolHeader, pageSizeEmu, { includeStudentBar: false, includeMod4StudentField: true, studentIdDigits: opts.studentIdDigits }));
   zip.file('word/_rels/header_bf.xml.rels', headerAnchorRels);
   zip.file('word/footer_bf.xml', buildSingleSectionFooterXml(opts.paperId || ''));
 
