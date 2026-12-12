@@ -2005,7 +2005,9 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
           pageCount: layout.pageCount,
           questionPages: layout.questionPages,
           answerBox: layout.answerBox,
-          blankAnchors: layout.blankAnchors
+          blankAnchors: layout.blankAnchors,
+          questionBoxes: layout.questionBoxes,
+          studentIdBoxes: layout.studentIdBoxes
         });
         void syncGradingPackSilently(edition.id, pack);
       } catch {}

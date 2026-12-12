@@ -1223,7 +1223,9 @@ const selectionTools = {
           pageCount:layout.pageCount,
           questionPages:layout.questionPages,
           answerBox:layout.answerBox,
-          blankAnchors:layout.blankAnchors
+          blankAnchors:layout.blankAnchors,
+          questionBoxes:layout.questionBoxes,
+          studentIdBoxes:layout.studentIdBoxes
         });
         if(typeof syncGradingPackSilently==='function'){
           void syncGradingPackSilently(edition.id,pack);
@@ -1259,7 +1261,9 @@ const selectionTools = {
           pageCount:layout.pageCount,
           questionPages:layout.questionPages,
           answerBox:layout.answerBox,
-          blankAnchors:layout.blankAnchors
+          blankAnchors:layout.blankAnchors,
+          questionBoxes:layout.questionBoxes,
+          studentIdBoxes:layout.studentIdBoxes
         });
         await uploadGradingPackToServer(edition.id,pack);
         this.wordNotice={id:edition.id,text:'已同步批改包（卷号 '+paperId+'，共 '+(layout.pageCount||'?')+' 页），阅卷系统可直接免传文件拉取。'};

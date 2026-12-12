@@ -523,6 +523,7 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
       return configureSingleSectionGradingWord(patched,{
         paperId:gradingOpts.paperId,
         title:edition.name,
+        studentIdDigits:gradingOpts.studentIdDigits,
         schoolHeader:templateHeader || gradingOpts.schoolHeader || ''
       });
     }
