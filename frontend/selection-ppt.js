@@ -2009,7 +2009,9 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
         answerBox: layout.answerBox,
         blankAnchors: layout.blankAnchors,
         questionBoxes: layout.questionBoxes,
-        studentIdBoxes: layout.studentIdBoxes
+        studentIdBoxes: layout.studentIdBoxes,
+        idMarksWithMm: layout.idMarksWithMm,
+        choiceMarksWithMm: layout.choiceMarksWithMm
       });
       assertGradingPackConsistent(pack, { pdfPageCount: countPrintSheets(html) });
       if (typeof syncGradingPackSilently === 'function') {

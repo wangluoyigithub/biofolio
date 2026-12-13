@@ -31,6 +31,17 @@ const SHEET_STUDENT_HDR_TOP_MM = 6;   // header top edge, same as the 4mm corner
 const SHEET_STUDENT_HDR_H_MM = 7;     // header height: bottom edge at 13mm, inside the 14mm top margin
 const SHEET_STUDENT_HDR_FILL_MM = 24; // 班级 / 姓名 blank line width, unchanged
 
+// OMR square-bracket mark geometry (BIO-012: S2b student ID + S6.1 choice options)
+const OMR_MARK_STYLE = 'bracket_letter_v1';
+const OMR_BRACKET_INNER_W_MM = 4.6;   // >= 4.0mm inner fillable width
+const OMR_BRACKET_INNER_H_MM = 4.2;   // >= 4.0mm inner fillable height
+const OMR_BRACKET_STROKE_MM = 0.3;    // bracket stroke thickness
+const OMR_BRACKET_SERIF_MM = 1.1;     // horizontal serif width for '[' and ']'
+const OMR_BRACKET_LETTER_PT = 8.0;    // slightly smaller than 12pt body
+const OMR_BRACKET_LETTER_COLOR = '#555'; // dark gray for filled-vs-blank contrast (tunable after trial print)
+const OMR_ID_ROW_HEIGHT_MM = 5.8;     // >= 5.5mm row height
+const OMR_ID_BOX_MM = 5.5;            // handwritten digit box at start of each ID row
+
 const GRADING_IMG_TIER_LIMITS = {
   choice: { maxW: 95, maxH: 48 },
   subjective: { maxW: 140, maxH: 65 },
@@ -202,6 +213,14 @@ function validateGradingPackConsistency(pack, opts = {}) {
   for (const [i, box] of (Array.isArray(pack.student_id_boxes) ? pack.student_id_boxes : []).entries()) {
     gradingPackPageIssues(`student_id_boxes[${i}]`, box.page, pageCount, issues);
     gradingPackRectIssues(`student_id_boxes[${i}] mm`, box.mm, issues);
+  }
+  for (const [i, mark] of (Array.isArray(pack.id_marks_with_mm) ? pack.id_marks_with_mm : []).entries()) {
+    gradingPackPageIssues(`id_marks_with_mm[${i}]`, mark.page, pageCount, issues);
+    gradingPackRectIssues(`id_marks_with_mm[${i}]`, mark, issues);
+  }
+  for (const [i, mark] of (Array.isArray(pack.choice_marks_with_mm) ? pack.choice_marks_with_mm : []).entries()) {
+    gradingPackPageIssues(`choice_marks_with_mm[${i}]`, mark.page, pageCount, issues);
+    gradingPackRectIssues(`choice_marks_with_mm[${i}]`, mark, issues);
   }
   for (const [qi, q] of (Array.isArray(pack.questions) ? pack.questions : []).entries()) {
     const label = `第 ${q?.no ?? qi + 1} 题`;
@@ -1861,6 +1880,8 @@ function buildGradingPack(edition, items, opts = {}) {
   const blankAnchors = opts.blankAnchors || null;
   const questionBoxes = opts.questionBoxes || null;
   const studentIdBoxes = Array.isArray(opts.studentIdBoxes) ? opts.studentIdBoxes : null;
+  const idMarksWithMm = Array.isArray(opts.idMarksWithMm) ? opts.idMarksWithMm : null;
+  const choiceMarksWithMm = Array.isArray(opts.choiceMarksWithMm) ? opts.choiceMarksWithMm : null;
   const pageCount = Number.isInteger(opts.pageCount) && opts.pageCount > 0 ? opts.pageCount : null;
   const generatedAt = opts.generatedAt || isoLocalTimestamp();
   const choiceEntries = collectChoiceBoxEntries(edition, items);
@@ -2030,6 +2051,9 @@ function buildGradingPack(edition, items, opts = {}) {
     },
     answer_box: answerBox,
     objectiveAnswerGrid,
+    mark_style: OMR_MARK_STYLE,
+    ...(idMarksWithMm && idMarksWithMm.length ? { id_marks_with_mm: idMarksWithMm } : {}),
+    ...(choiceMarksWithMm && choiceMarksWithMm.length ? { choice_marks_with_mm: choiceMarksWithMm } : {}),
     ...(studentIdBoxes && studentIdBoxes.length
       ? { student_id_boxes: studentIdBoxes.map(box => ({ page: box.page, mm: box.mm, normRect: box.normRect })) }
       : {}),
@@ -2044,7 +2068,7 @@ ${BIOFOLIO_FONT_FACE_CSS}
 @page { size: A4; margin: 0; }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: #fff; color: #111; }
-body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .grading-sheet { width: 210mm; height: 297mm; padding: 14mm 15mm 22mm 15mm; display: flex; flex-direction: column; overflow: hidden; page-break-after: always; break-after: page; position: relative; background: #fff; }
 .grading-sheet:last-child { page-break-after: auto; break-after: auto; }
 .hdr-school { flex: none; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1.2mm; margin-bottom: 2mm; border-bottom: 0.5pt solid #999; text-align: center; }
@@ -2065,7 +2089,7 @@ body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .ftr-qr-wrap { position: relative; z-index: 1; display: inline-flex; align-items: flex-end; gap: 3mm; height: 15mm; background: #fff; }
 .ftr-qr-code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Courier New", monospace; font-size: 7pt; line-height: 1.2; color: #111; padding-bottom: 1mm; white-space: nowrap; }
 .ftr-qr-wrap svg { display: block; width: 15mm; height: 15mm; flex: none; shape-rendering: crispEdges; }
-.paper-head { text-align: center; margin-bottom: 5pt; padding-bottom: 4pt; border-bottom: 0.7pt solid #999; }
+.paper-head { text-align: center; margin-bottom: 3pt; padding-bottom: 2.5pt; border-bottom: 0.7pt solid #999; }
 .paper-head h1 { margin: 0 0 2pt; font-size: 14.5pt; font-weight: 700; line-height: 1.25; }
 .paper-meta { margin: 1pt 0 3pt; font-size: 9pt; color: #333; }
 .student-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3mm 5.5mm; margin: 3pt 0 0.5pt; font-size: 9.8pt; color: #111; }
@@ -2075,14 +2099,36 @@ body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .id-box-group { display: inline-flex; align-items: center; gap: ${GRADING_ID_BOX_GAP_MM}mm; }
 .id-label { margin-right: 0.5mm; }
 .id-box { display: inline-block; width: ${GRADING_ID_BOX_MM}mm; height: ${GRADING_ID_BOX_MM}mm; border: 0.35mm solid #000; background: #fff; }
-.section-head { margin: 6pt 0 3pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
-.q-item { margin: 0 0 4.5pt; }
-.q-item.q-part-head { margin-bottom: 1.5pt; }
-.q-item.q-part-cont { margin: 0 0 1.5pt; }
-.q-item.q-part-last { margin-bottom: 4.5pt; }
+.omr-bk { display: inline-flex; align-items: center; justify-content: center; position: relative; border-left: ${OMR_BRACKET_STROKE_MM}mm solid #222; border-right: ${OMR_BRACKET_STROKE_MM}mm solid #222; vertical-align: middle; box-sizing: content-box; padding: 0.1mm 0; }
+.omr-bk::before, .omr-bk::after { content: ""; position: absolute; left: -${OMR_BRACKET_STROKE_MM}mm; right: -${OMR_BRACKET_STROKE_MM}mm; height: ${OMR_BRACKET_STROKE_MM}mm; border-left: ${OMR_BRACKET_SERIF_MM}mm solid #222; border-right: ${OMR_BRACKET_SERIF_MM}mm solid #222; box-sizing: border-box; pointer-events: none; }
+.omr-bk::before { top: 0; }
+.omr-bk::after { bottom: 0; }
+.omr-bk-inner { display: inline-flex; align-items: center; justify-content: center; width: ${OMR_BRACKET_INNER_W_MM}mm; height: ${OMR_BRACKET_INNER_H_MM}mm; font-family: "Helvetica Neue", Arial, sans-serif; font-weight: 300; font-size: ${OMR_BRACKET_LETTER_PT}pt; line-height: 1; color: ${OMR_BRACKET_LETTER_COLOR}; user-select: none; }
+.omr-choice-mark { margin-right: 1.2mm; transform: translateY(-0.25mm); }
+.student-info-card { display: flex; align-items: stretch; width: 100%; border: 0.5pt solid #444; margin: 3pt 0 2pt; box-sizing: border-box; text-align: left; }
+.student-info-left { flex: 0 0 56mm; display: flex; flex-direction: column; justify-content: center; gap: 4.5mm; padding: 2mm 4mm; border-right: 0.5pt solid #444; font-size: 9.8pt; color: #111; box-sizing: border-box; }
+.student-info-left .fill-line { width: 32mm; }
+.student-info-right { flex: 1; min-width: 0; padding: 1.2mm 3.5mm; box-sizing: border-box; }
+.student-id-tip { font-size: 8.2pt; color: #444; line-height: 1.2; margin-bottom: 0.8mm; }
+.student-id-tip strong { font-weight: 700; color: #111; margin-right: 2mm; }
+.student-id-rows { display: flex; flex-direction: column; gap: 0; }
+.student-id-row { display: flex; align-items: center; height: ${OMR_ID_ROW_HEIGHT_MM}mm; }
+.student-id-row .id-box { width: ${OMR_ID_BOX_MM}mm; height: ${OMR_ID_BOX_MM}mm; border: 0.35mm solid #222; background: #fff; margin-right: 2.6mm; flex: none; box-sizing: border-box; }
+.student-id-row .id-bk-group { display: inline-flex; align-items: center; gap: 1.8mm; }
+.student-cont-card { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0.5pt solid #444; padding: 1.2mm 3.5mm; margin: 0 0 3pt; box-sizing: border-box; }
+.student-cont-meta { font-size: 8.4pt; color: #333; line-height: 1.35; max-width: 52mm; }
+.student-cont-meta strong { display: block; font-size: 9.2pt; color: #111; margin-bottom: 0.6mm; }
+.choice-mark-guide { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 1mm 3mm; font-size: 8.2pt; color: #222; background: #fafafa; border: 0.4pt solid #bbb; padding: 0.9mm 2.5mm; margin: 2pt 0 3pt; line-height: 1.2; }
+.choice-mark-examples { display: inline-flex; align-items: center; gap: 2.4mm; }
+.choice-mark-ex { display: inline-flex; align-items: center; gap: 0.8mm; font-size: 7.8pt; color: #444; }
+.section-head { margin: 4.5pt 0 2pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
+.q-item { margin: 0 0 3.2pt; }
+.q-item.q-part-head { margin-bottom: 1.2pt; }
+.q-item.q-part-cont { margin: 0 0 1.2pt; }
+.q-item.q-part-last { margin-bottom: 3.2pt; }
 .q-body { display: block; }
 .q-no { font-weight: 600; float: left; margin-right: 2.5pt; }
-.doc p { margin: 0 0 2pt; white-space: pre-wrap; overflow-wrap: anywhere; }
+.doc p { margin: 0 0 1.4pt; white-space: pre-wrap; overflow-wrap: anywhere; }
 .doc p:first-child { display: inline; }
 .doc p:first-child::after { content: ""; display: block; }
 .q-part-cont .doc p:first-child { display: block; }
@@ -2094,8 +2140,8 @@ body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .doc table { border-collapse: collapse; margin: 2.5pt 0; max-width: 100%; }
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) td,
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) th { border: 0.6pt solid #444; padding: 1.8pt 5pt; font-size: 9.5pt; }
-.doc table.opt-table { width: 100%; table-layout: fixed; margin: 0.8pt 0 1pt; border: 0; }
-.doc table.opt-table td { border: 0; padding: 0.5pt 5pt 0.5pt 0; font-size: 12pt; line-height: 1.43; vertical-align: top; }
+.doc table.opt-table { width: 100%; table-layout: fixed; margin: 0.5pt 0 0.8pt; border: 0; }
+.doc table.opt-table td { border: 0; padding: 0.3pt 4pt 0.3pt 0; font-size: 12pt; line-height: 1.35; vertical-align: top; }
 .doc table.fig-wrap-table { width: 100%; table-layout: fixed; margin: 1pt 0 1.5pt; border: 0; }
 .doc table.fig-wrap-table td { border: 0; padding: 0; vertical-align: top; }
 .doc table.fig-wrap-table td.fig-wrap-text { padding-right: 2.5mm; }
@@ -2106,7 +2152,7 @@ body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .doc table.fig-pair-table { width: 100%; table-layout: fixed; margin: 2pt 0; border: 0; }
 .doc table.fig-pair-table td { width: 50%; border: 0; padding: 0 1.5mm; text-align: center; vertical-align: middle; }
 .doc table.fig-pair-table td img { display: inline-block; margin: 0 auto; }
-.choice-ans-wrap { margin: 3mm 0 3.5mm; width: 180mm; }
+.choice-ans-wrap { margin: 2mm 0 2.5mm; width: 180mm; }
 .choice-ans-grid { width: 180mm; border-collapse: collapse; table-layout: fixed; margin: 0; }
 .ans-title-cell { height: 5mm; padding: 0 1mm 0 0.35mm; text-align: left; vertical-align: middle; background: #fafafa; border: 0.75pt solid #000; line-height: 1; white-space: nowrap; overflow: hidden; }
 .ans-grid-probe { font-family: Consolas, "Courier New", monospace; font-size: 2pt; color: #efefef; line-height: 1; margin-right: 0.6mm; user-select: none; }
@@ -2118,20 +2164,71 @@ body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .ans-after-last-write { border-left: 1pt solid #000; }
 `;
 
+function buildOmrBracketHtml(label, cls = '', attrs = '') {
+  const clsAttr = cls ? ` ${cls}` : '';
+  const extraAttrs = attrs ? ` ${attrs}` : '';
+  return `<span class="omr-bk${clsAttr}"${extraAttrs}><span class="omr-bk-inner">${label}</span></span>`;
+}
+
+function buildStudentIdRowsHtml(studentIdDigits) {
+  const digits = normalizeStudentIdDigits(studentIdDigits);
+  const rows = [];
+  for (let d = 1; d <= digits; d++) {
+    const brackets = [];
+    for (let n = 0; n <= 9; n++) {
+      brackets.push(buildOmrBracketHtml(String(n), 'omr-id-mark', `data-omr-digit-idx="${d}" data-omr-digit="${n}"`));
+    }
+    rows.push(`<div class="student-id-row"><span class="id-box" data-id-digit="${d}"></span><span class="id-bk-group">${brackets.join('')}</span></div>`);
+  }
+  return `<div class="student-id-rows">${rows.join('')}</div>`;
+}
+
+function buildStudentContIdHtml(studentIdDigits) {
+  return `<div class="student-cont-card">
+    <div class="student-cont-meta"><strong>学号</strong>先写数字，再把对应方括号涂满</div>
+    ${buildStudentIdRowsHtml(studentIdDigits)}
+  </div>`;
+}
+
+function buildChoiceMarkGuideHtml() {
+  const filledEx = buildOmrBracketHtml('<svg viewBox="0 0 12 10" width="12" height="10" aria-hidden="true"><rect x="1" y="1" width="10" height="8" fill="#111"/></svg>');
+  const tickEx = buildOmrBracketHtml('<svg viewBox="0 0 12 10" width="12" height="10" aria-hidden="true"><path d="M2 5.2 L4.8 8 L10 2" fill="none" stroke="#111" stroke-width="1.3"/></svg>');
+  const circleEx = buildOmrBracketHtml('<svg viewBox="0 0 12 10" width="12" height="10" aria-hidden="true"><circle cx="6" cy="5" r="3.4" fill="none" stroke="#111" stroke-width="1.2"/></svg>');
+  return `<div class="choice-mark-guide">
+    <span>选择题请把所选选项的方括号涂满，如 ${filledEx}；改答请擦干净</span>
+    <span class="choice-mark-examples">
+      <span class="choice-mark-ex">正确 ${filledEx}</span>
+      <span class="choice-mark-ex">错误 ${tickEx} ${circleEx}</span>
+    </span>
+  </div>`;
+}
+
 function buildStudentLeadHtml(edition, items, studentIdDigits) {
   const digits = normalizeStudentIdDigits(studentIdDigits);
   const grading = edition?.grading;
   const meta = [edition?.purpose, grading ? `满分 ${grading.total} 分` : '', `${items.length} 道题`].filter(Boolean).join('　·　');
-  const boxes = Array.from({ length: digits }, () => '<span class="id-box"></span>').join('');
-  const twoRow = digits > 8 ? ' two-row' : '';
-  return `<header class="paper-head">
-    <h1>${escapeDoc(edition?.name || '生物试卷')}</h1>
-    ${meta ? `<p class="paper-meta">${escapeDoc(meta)}</p>` : ''}
-    <div class="student-bar${twoRow}">
-      <span class="student-fields"><span>班级：<span class="fill-line"></span></span><span>姓名：<span class="fill-line"></span></span></span>
-      <span class="id-box-group"><span class="id-label">学号：</span>${boxes}</span>
+  const hasChoice = Array.isArray(items) && items.some(it => {
+    const rule = grading?.items?.[it?.q?.id];
+    const kind = rule ? rule.kind : basketSection(it.q);
+    return kind === 1 || kind === 2;
+  });
+  return `<div class="lead-block">
+    <header class="paper-head">
+      <h1>${escapeDoc(edition?.name || '生物试卷')}</h1>
+      ${meta ? `<p class="paper-meta">${escapeDoc(meta)}</p>` : ''}
+    </header>
+    <div class="student-info-card">
+      <div class="student-info-left">
+        <span>班级 <span class="fill-line"></span></span>
+        <span>姓名 <span class="fill-line"></span></span>
+      </div>
+      <div class="student-info-right">
+        <div class="student-id-tip"><strong>学号</strong>先写数字，再把对应方括号涂满</div>
+        ${buildStudentIdRowsHtml(digits)}
+      </div>
     </div>
-  </header>`;
+    ${hasChoice ? buildChoiceMarkGuideHtml() : ''}
+  </div>`;
 }
 
 function applyImageBoxAttrs(img, box) {
@@ -2438,6 +2535,39 @@ function splitQuestionHtmlChunks(faceHtml, isChoice = false) {
   });
 }
 
+function decorateChoiceBracketOptionsHtml(html, questionNo) {
+  if (typeof document === 'undefined' || !html) return html;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const containers = Array.from(tpl.content.querySelectorAll('table.opt-table td, p'));
+  for (const el of containers) {
+    if (el.tagName === 'P' && el.closest('table.opt-table')) continue;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let tn = walker.nextNode();
+    while (tn && !(tn.nodeValue || '').trim()) {
+      tn = walker.nextNode();
+    }
+    if (!tn) continue;
+    const m = (tn.nodeValue || '').match(/^([\s\u3000]*)([A-H])\s*[.．、][\s\u3000]*(.*)$/s);
+    if (!m) continue;
+    const letter = m[2];
+    const rest = m[3] || '';
+    const holder = document.createElement('span');
+    holder.innerHTML = buildOmrBracketHtml(
+      letter,
+      'omr-choice-mark',
+      `data-omr-q="${questionNo}" data-omr-opt="${letter}"`
+    );
+    const bk = holder.firstElementChild;
+    const parent = tn.parentNode;
+    if (bk && parent) {
+      parent.insertBefore(bk, tn);
+      tn.nodeValue = rest;
+    }
+  }
+  return tpl.innerHTML;
+}
+
 async function prepareStudentFlowUnits(edition, items) {
   const grading = edition?.grading;
   const headings = new Map(paperSections(items.map(it => it.q), grading).map(g => [g.questions[0].id, g.title]));
@@ -2463,12 +2593,15 @@ async function prepareStudentFlowUnits(edition, items) {
       tier,
       manualTier: manual
     });
-    const face = layoutQuestionFiguresHtml(inlinedFace, {
+    const laidOutFace = layoutQuestionFiguresHtml(inlinedFace, {
       bodyWidthMm: GRADING_BODY_WIDTH_MM,
       isChoice,
       tier,
       manualTier: manual
     });
+    const face = (qKind === 1 || qKind === 2)
+      ? decorateChoiceBracketOptionsHtml(laidOutFace, i + 1)
+      : laidOutFace;
     // Subjective answers: wrap every printed answer line so the pagination iframe can measure it.
     const anchoredFace = isChoice ? face : annotateBlankAnchors(face, i + 1).html;
     const prefix = `${i + 1}．` + (qKind === 3 && rule ? `（${rule.points}分）` : '');
@@ -2652,11 +2785,13 @@ function measureChoiceAnswerBoxInPage(doc, refPage, pageNo, choiceEntries) {
 //   3. page 1 student-bar ID boxes -> [{ page, mm, normRect }] left to right.
 // All three use the A4 logical page top-left as origin in millimetres (normRect = mm ÷ 210/297,
 // the same frame as questions[].blanks[].mm from BIO-009, NOT the 4-corner toAnchorNormRect frame).
-function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
+function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages, contIdHtml = '') {
   const out = new Map();
   const questionBoxes = new Map();
   const studentIdBoxes = [];
-  const empty = { blankAnchors: out, questionBoxes, studentIdBoxes };
+  const idMarksWithMm = [];
+  const choiceMarksWithMm = [];
+  const empty = { blankAnchors: out, questionBoxes, studentIdBoxes, idMarksWithMm, choiceMarksWithMm };
   if (!doc || !refPage || !refBody || !Array.isArray(pages) || !pages.length) return empty;
   const toMm = (pageRect, r) => ({
     x: roundMm2(((r.left - pageRect.left) / pageRect.width) * 210),
@@ -2665,7 +2800,10 @@ function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
     h: roundMm2((r.height / pageRect.height) * 297)
   });
   for (const p of pages) {
-    refBody.innerHTML = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
+    const prefixHtml = p.pageNo === 1
+      ? leadHtml
+      : (p.pageNo > 1 && p.pageNo % 4 === 1 ? contIdHtml : '');
+    refBody.innerHTML = prefixHtml + p.units.map(u => u.html).join('');
     const pageRect = refPage.getBoundingClientRect();
     if (!pageRect.width || !pageRect.height) continue;
 
@@ -2748,13 +2886,57 @@ function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
       questionBoxes.get(qi).push({ page: p.pageNo, mm, normRect: toPageNormRect(mm) });
     }
 
-    // 3. page 1 student-bar ID boxes (same 6mm boxes the header repeats on page 5/9/13…)
+    // 3. page 1 student ID boxes (handwritten boxes in Scheme B info card)
     if (p.pageNo === 1) {
-      for (const el of Array.from(refBody.querySelectorAll('.student-bar .id-box'))) {
+      for (const el of Array.from(refBody.querySelectorAll('.student-info-card .id-box, .student-bar .id-box'))) {
         const r = el.getBoundingClientRect();
         if (!(r.width > 0.4) || !(r.height > 0.4)) continue;
         studentIdBoxes.push({ page: 1, mm: toMm(pageRect, r) });
       }
+    }
+
+    // 4. S2b student ID bracket marks (page 1 + continuation sheet pages 5/9/13...)
+    for (const el of Array.from(refBody.querySelectorAll('.omr-id-mark'))) {
+      const digitIndex = Number(el.getAttribute('data-omr-digit-idx'));
+      const digit = Number(el.getAttribute('data-omr-digit'));
+      if (!Number.isInteger(digitIndex) || digitIndex < 1 || !Number.isInteger(digit) || digit < 0 || digit > 9) continue;
+      const inner = el.querySelector('.omr-bk-inner') || el;
+      const r = inner.getBoundingClientRect();
+      if (!(r.width > 0.4) || !(r.height > 0.4)) continue;
+      const mm = toMm(pageRect, r);
+      if (!(mm.w > 0) || !(mm.h > 0)) continue;
+      idMarksWithMm.push({
+        digit_index: digitIndex,
+        digit,
+        page: p.pageNo,
+        x: mm.x,
+        y: mm.y,
+        w: mm.w,
+        h: mm.h,
+        normRect: toPageNormRect(mm)
+      });
+    }
+
+    // 5. S6.1 choice bracket marks (inner fillable rectangle excluding bracket strokes)
+    for (const el of Array.from(refBody.querySelectorAll('.omr-choice-mark'))) {
+      const questionNo = Number(el.getAttribute('data-omr-q'));
+      const option = String(el.getAttribute('data-omr-opt') || '').trim();
+      if (!Number.isInteger(questionNo) || questionNo < 1 || !option) continue;
+      const inner = el.querySelector('.omr-bk-inner') || el;
+      const r = inner.getBoundingClientRect();
+      if (!(r.width > 0.4) || !(r.height > 0.4)) continue;
+      const mm = toMm(pageRect, r);
+      if (!(mm.w > 0) || !(mm.h > 0)) continue;
+      choiceMarksWithMm.push({
+        question_no: questionNo,
+        option,
+        page: p.pageNo,
+        x: mm.x,
+        y: mm.y,
+        w: mm.w,
+        h: mm.h,
+        normRect: toPageNormRect(mm)
+      });
     }
   }
   for (const entry of out.values()) {
@@ -2773,7 +2955,9 @@ function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages) {
   }
   studentIdBoxes.sort((a, b) => (a.page - b.page) || (a.mm.x - b.mm.x) || (a.mm.y - b.mm.y));
   for (const box of studentIdBoxes) box.normRect = toPageNormRect(box.mm);
-  return { blankAnchors: out, questionBoxes, studentIdBoxes };
+  idMarksWithMm.sort((a, b) => (a.page - b.page) || (a.digit_index - b.digit_index) || (a.digit - b.digit));
+  choiceMarksWithMm.sort((a, b) => (a.question_no - b.question_no) || a.option.localeCompare(b.option));
+  return { blankAnchors: out, questionBoxes, studentIdBoxes, idMarksWithMm, choiceMarksWithMm };
 }
 
 async function paginateStudentPaper(edition, items, opts = {}) {
@@ -2798,6 +2982,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
     };
   }
   const leadHtml = buildStudentLeadHtml(edition, items, digits);
+  const contIdHtml = buildStudentContIdHtml(digits);
   const hdrHtml = schoolHeader ? `<div class="hdr-school">${escapeDoc(schoolHeader)}</div>` : '';
   const measureHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>${GRADING_A4_PRINT_CSS}
@@ -2813,6 +2998,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
 </div>
 <div id="measure-pool">
   <div id="m-lead">${leadHtml}</div>
+  <div id="m-cont">${contIdHtml}</div>
   ${units.map((u, idx) => `<div data-u="${idx}">${u.html}</div>`).join('')}
 </div>
 </body></html>`;
@@ -2862,6 +3048,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
     }
     const usable = Math.floor(refBodyH * safetyRatio);
     const leadNode = doc.getElementById('m-lead')?.firstElementChild;
+    const contIdNode = doc.getElementById('m-cont')?.firstElementChild;
     const unitNodes = units.map((_, idx) => doc.querySelector(`[data-u="${idx}"]`)?.firstElementChild);
 
     const pages = [];
@@ -2873,6 +3060,9 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       pages.push(current);
       current = { pageNo: pages.length + 1, units: [] };
       refBody.innerHTML = '';
+      if (current.pageNo > 1 && current.pageNo % 4 === 1 && contIdNode) {
+        refBody.appendChild(contIdNode.cloneNode(true));
+      }
     };
     const overflows = () => {
       const last = refBody.lastElementChild;
@@ -2893,9 +3083,10 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       for (const c of appended) refBody.removeChild(c);
       return !over;
     };
-    const fitsOnFreshPage = (startIdx, endIdx) => {
+    const fitsOnFreshPage = (startIdx, endIdx, isContSheet = false) => {
       if (!refFreshBody) return false;
       refFreshBody.innerHTML = '';
+      if (isContSheet && contIdNode) refFreshBody.appendChild(contIdNode.cloneNode(true));
       for (let k = startIdx; k <= endIdx; k++) {
         if (unitNodes[k]) refFreshBody.appendChild(unitNodes[k].cloneNode(true));
       }
@@ -2911,13 +3102,14 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       const u = units[i];
       const node = unitNodes[i];
       if (!node) { current.units.push(u); continue; }
+      const nextIsCont = (pages.length + 1) > 1 && (pages.length + 1) % 4 === 1;
 
       if (u.kind === 'section' && i + 1 < units.length && unitNodes[i + 1]) {
         const hasContent = current.units.length > 0 || current.pageNo === 1;
         const nextLeadSpan = units[i + 1]?.leadSpan || 1;
         const candEnd = nextLeadSpan > 1 ? Math.min(units.length - 1, i + nextLeadSpan) : (i + 1);
-        const targetEnd = (candEnd > i + 1 && fitsOnFreshPage(i, candEnd)) ? candEnd : (i + 1);
-        if (hasContent && !fitsOnCurrentPage(i, targetEnd) && fitsOnFreshPage(i, targetEnd)) {
+        const targetEnd = (candEnd > i + 1 && fitsOnFreshPage(i, candEnd, nextIsCont)) ? candEnd : (i + 1);
+        if (hasContent && !fitsOnCurrentPage(i, targetEnd) && fitsOnFreshPage(i, targetEnd, nextIsCont)) {
           startNextPage();
         }
         refBody.appendChild(node.cloneNode(true));
@@ -2928,7 +3120,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       // Keep subjective question stem together with at least its first sub-question when they fit on one page.
       if (u.kind === 'question' && u.isQuestionHead && (u.leadSpan || 1) > 1 && current.units.length > 0) {
         const leadEnd = Math.min(units.length - 1, i + u.leadSpan - 1);
-        if (!fitsOnCurrentPage(i, leadEnd) && fitsOnFreshPage(i, leadEnd)) {
+        if (!fitsOnCurrentPage(i, leadEnd) && fitsOnFreshPage(i, leadEnd, nextIsCont)) {
           startNextPage();
           refBody.appendChild(node.cloneNode(true));
           current.units.push(u);
@@ -2958,12 +3150,13 @@ async function paginateStudentPaper(edition, items, opts = {}) {
         if (u.kind === 'answer_box') hasAnsBox = true;
       }
       if (hasAnsBox && choiceEntries.length) {
-        refBody.innerHTML = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
+        const prefixHtml = p.pageNo === 1 ? leadHtml : (p.pageNo > 1 && p.pageNo % 4 === 1 ? contIdHtml : '');
+        refBody.innerHTML = prefixHtml + p.units.map(u => u.html).join('');
         answerBox = measureChoiceAnswerBoxInPage(doc, refPage, p.pageNo, choiceEntries);
       }
     }
 
-    const anchors = measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages);
+    const anchors = measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages, contIdHtml);
 
     return {
       pageCount: pages.length,
@@ -2975,6 +3168,8 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       blankAnchors: anchors.blankAnchors,
       questionBoxes: anchors.questionBoxes,
       studentIdBoxes: anchors.studentIdBoxes,
+      idMarksWithMm: anchors.idMarksWithMm,
+      choiceMarksWithMm: anchors.choiceMarksWithMm,
       units
     };
   } catch (error) {
@@ -3037,17 +3232,15 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
   assertPaginationReady(layout, '导出学生版 PDF');
   const totalPages = layout.pages.length;
   const leadHtml = buildStudentLeadHtml(edition, items, digits);
+  const contIdHtml = buildStudentContIdHtml(digits);
   const hdrHtml = schoolHeader ? `<div class="hdr-school">${escapeDoc(schoolHeader)}</div>` : '';
-  const studentHdrHtml = buildSheetStudentHeaderHtml(digits);
 
   const stampedSheets = layout.pages.map(p => {
-    const bodyHtml = (p.pageNo === 1 ? leadHtml : '') + p.units.map(u => u.html).join('');
+    const isContSheet = p.pageNo > 1 && p.pageNo % 4 === 1;
+    const prefixHtml = p.pageNo === 1 ? leadHtml : (isContSheet ? contIdHtml : '');
+    const bodyHtml = prefixHtml + p.units.map(u => u.html).join('');
     const stampHtml = buildGradingStampOverlayHtml(paperId, p.pageNo, totalPages);
-    // 8K folded booklet: 4 logical pages per physical sheet -> stamp student info header on page 5, 9, 13...
-    // Page 1 already carries the title-below student bar with machine-readable ID boxes (keep single set).
-    const sheetStartHdr = (p.pageNo > 1 && p.pageNo % 4 === 1) ? studentHdrHtml : '';
     return `<div class="grading-sheet" data-page="${p.pageNo}">
-      ${sheetStartHdr}
       ${hdrHtml}
       <div class="sheet-content">${bodyHtml}</div>
       ${stampHtml}
@@ -3058,6 +3251,52 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition?.name || '生物试卷')}</title>
 <style>${GRADING_A4_PRINT_CSS}</style>${'</' + 'head>'}<body>${stampedSheets.join('')}</body></html>`;
+}
+
+// S6.2 printable calibration sheet: same page contains blank, pen-filled, pencil-filled,
+// half-filled, checkmark, circle, and filled-then-erased bracket marks.
+function buildCalibrationPrintHtml() {
+  const states = [
+    { key: 'blank', label: '1. 空白方括号（未涂）', sampleSvg: '' },
+    { key: 'pen_full', label: '2. 签字笔涂满（参考样本 + 空白手涂）', sampleSvg: '<rect x="0.8" y="0.8" width="10.4" height="8.4" fill="#111"/>' },
+    { key: 'pencil_full', label: '3. 铅笔涂满（参考样本 + 空白手涂）', sampleSvg: '<rect x="0.8" y="0.8" width="10.4" height="8.4" fill="#4b4b4b"/>' },
+    { key: 'half', label: '4. 只涂一半（参考样本 + 空白手涂）', sampleSvg: '<rect x="0.8" y="0.8" width="5.2" height="8.4" fill="#222"/>' },
+    { key: 'tick', label: '5. 打勾（参考样本 + 空白手涂）', sampleSvg: '<path d="M2 5.2 L4.8 8 L10 2" fill="none" stroke="#111" stroke-width="1.3"/>' },
+    { key: 'circle', label: '6. 画圈（参考样本 + 空白手涂）', sampleSvg: '<circle cx="6" cy="5" r="3.4" fill="none" stroke="#111" stroke-width="1.2"/>' },
+    { key: 'erased', label: '7. 涂了又擦掉（参考样本 + 空白手涂）', sampleSvg: '<rect x="1.2" y="1.2" width="9.6" height="7.6" fill="#d8d8d8"/>' }
+  ];
+  const letters = ['A', 'B', 'C', 'D'];
+  const rowsHtml = states.map((st, idx) => {
+    const sampleCell = st.sampleSvg
+      ? buildOmrBracketHtml(`<svg viewBox="0 0 12 10" width="12" height="10" aria-hidden="true">${st.sampleSvg}</svg>`, 'omr-cal-sample')
+      : buildOmrBracketHtml('A', 'omr-cal-sample');
+    const blankChoices = letters.map(opt => buildOmrBracketHtml(opt, 'omr-choice-mark', `data-omr-q="${idx + 1}" data-omr-opt="${opt}"`)).join('<span style="display:inline-block;width:3mm"></span>');
+    const blankDigits = Array.from({ length: 5 }, (_, d) => buildOmrBracketHtml(String(d), 'omr-id-mark', `data-omr-digit-idx="${idx + 1}" data-omr-digit="${d}"`)).join('<span style="display:inline-block;width:1.8mm"></span>');
+    return `<div style="border:0.5pt solid #888;padding:2.5mm 3mm;margin-bottom:2.8mm;">
+      <div style="font-size:10pt;font-weight:700;margin-bottom:1.8mm;">${escapeDoc(st.label)}</div>
+      <div style="display:flex;align-items:center;gap:6mm;font-size:9pt;">
+        <span>示意：${sampleCell}</span>
+        <span>选择题组：${blankChoices}</span>
+        <span>学号组：${blankDigits}</span>
+      </div>
+    </div>`;
+  }).join('');
+  const stampHtml = buildGradingStampOverlayHtml('CALIBRATION', 1, 1);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
+<title>S6.2 方括号涂卡打印校准页</title>
+<style>${GRADING_A4_PRINT_CSS}</style>${'</' + 'head>'}<body>
+<div class="grading-sheet" data-page="1">
+  <div class="sheet-content">
+    <header class="paper-head">
+      <h1>S6.2 方括号涂卡打印校准页</h1>
+      <p class="paper-meta">方括号内径 ${OMR_BRACKET_INNER_W_MM}×${OMR_BRACKET_INNER_H_MM}mm · 字母 ${OMR_BRACKET_LETTER_PT}pt ${OMR_BRACKET_LETTER_COLOR} · 请用实际打印机印刷后按各行要求手涂并 300 DPI 扫描</p>
+    </header>
+    <div style="margin-top:3mm;">${rowsHtml}</div>
+  </div>
+  ${stampHtml}
+</div>
+</body></html>`;
 }
 
 // ---------- Vector PDF Stamper (pdf-lib drawRectangle) + BFGRID0 Anchor Extractor ----------
@@ -3419,7 +3658,9 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
       answerBox,
       blankAnchors: opts.blankAnchors,
       questionBoxes: opts.questionBoxes,
-      studentIdBoxes: opts.studentIdBoxes
+      studentIdBoxes: opts.studentIdBoxes,
+      idMarksWithMm: opts.idMarksWithMm,
+      choiceMarksWithMm: opts.choiceMarksWithMm
     });
   }
 
