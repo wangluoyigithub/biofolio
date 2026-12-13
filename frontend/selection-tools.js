@@ -1228,7 +1228,9 @@ const selectionTools = {
           answerBox:layout.answerBox,
           blankAnchors:layout.blankAnchors,
           questionBoxes:layout.questionBoxes,
-          studentIdBoxes:layout.studentIdBoxes
+          studentIdBoxes:layout.studentIdBoxes,
+          idMarksWithMm:layout.idMarksWithMm,
+          choiceMarksWithMm:layout.choiceMarksWithMm
         });
         assertGradingPackConsistent(pack);
         if(typeof syncGradingPackSilently==='function'){
@@ -1268,7 +1270,9 @@ const selectionTools = {
           answerBox:layout.answerBox,
           blankAnchors:layout.blankAnchors,
           questionBoxes:layout.questionBoxes,
-          studentIdBoxes:layout.studentIdBoxes
+          studentIdBoxes:layout.studentIdBoxes,
+          idMarksWithMm:layout.idMarksWithMm,
+          choiceMarksWithMm:layout.choiceMarksWithMm
         });
         assertGradingPackConsistent(pack);
         await uploadGradingPackToServer(edition.id,pack);
