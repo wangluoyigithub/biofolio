@@ -98,6 +98,145 @@ function countPrintSheets(html) {
   return (String(html || '').match(/class="(?:print-sheet|grading-sheet)"/g) || []).length || null;
 }
 
+// ---------- BIO-011 export consistency guardrails ----------
+// 分页在导出端浏览器现场测量；不同字体环境会让同一份卷排出不同页数。页数为空（catch 降级）
+// 或坐标/页码与 pageCount 对不上时，宁可中文报错阻断，也不许静默出一份页码错位的 PDF / 批改包。
+const GRADING_EXPORT_PAGE_W_MM = 210;
+const GRADING_EXPORT_PAGE_H_MM = 297;
+const GRADING_EXPORT_EPS_MM = 0.6; // 现场 getBoundingClientRect 测量容差（mm）
+const GRADING_EXPORT_BODY_BOX_MM = {
+  xMin: GRADING_PAGE_MARGIN_SIDE_MM,
+  xMax: GRADING_EXPORT_PAGE_W_MM - GRADING_PAGE_MARGIN_SIDE_MM,   // 195
+  yMin: GRADING_PAGE_MARGIN_TOP_MM,
+  yMax: GRADING_EXPORT_PAGE_H_MM - GRADING_PAGE_MARGIN_BOTTOM_MM  // 275
+};
+
+function gradingExportBlockedError(message, code) {
+  const err = Error(message);
+  err.code = code;
+  return err;
+}
+
+// 导出前调用：pageCount 必须有效（null = paginateStudentPaper 走了 catch 降级），且内嵌字体必须真的命中。
+function assertPaginationReady(layout, context = '出卷导出') {
+  const pageCount = Number(layout?.pageCount);
+  const hasPages = layout && Array.isArray(layout.pages) && layout.pages.length > 0;
+  const hasQuestionPages = layout && layout.questionPages && typeof layout.questionPages.get === 'function';
+  if (!Number.isInteger(pageCount) || pageCount <= 0 || !hasPages || !hasQuestionPages) {
+    const detail = layout?.error ? `（${layout.error}）` : '';
+    throw gradingExportBlockedError(
+      `${context} 已阻断：分页测量没有算出有效页数${detail}。为避免 PDF 印张与批改包页码错位，本次不生成 PDF / 批改包；请刷新页面后重试，仍失败请反馈浏览器版本与字体环境。`,
+      'PAGINATION_FAILED'
+    );
+  }
+  if (layout.fontEmbedded && layout.fontReady === false) {
+    throw gradingExportBlockedError(
+      `${context} 已阻断：内嵌字体（${BIOFOLIO_EMBEDDED_FONT_FAMILY}）未加载成功，分页会退回系统字体、页数会再次漂移。请确认使用的是最新构建的 library.html 后重试。`,
+      'EMBEDDED_FONT_UNAVAILABLE'
+    );
+  }
+  return pageCount;
+}
+
+function gradingPackPageIssues(label, page, pageCount, issues) {
+  const n = Number(page);
+  if (!Number.isInteger(n) || n < 1 || n > pageCount) {
+    issues.push(`${label} 的页码 ${page} 超出 1–${pageCount}`);
+  }
+}
+
+function gradingPackRectIssues(label, mm, issues) {
+  const x = Number(mm?.x), y = Number(mm?.y), w = Number(mm?.w), h = Number(mm?.h);
+  if (![x, y, w, h].every(Number.isFinite)) {
+    issues.push(`${label} 坐标缺失或不是数字`);
+    return;
+  }
+  if (!(w > 0) || !(h > 0)) {
+    issues.push(`${label} 宽高非正（w=${w}, h=${h}）`);
+    return;
+  }
+  const box = GRADING_EXPORT_BODY_BOX_MM, eps = GRADING_EXPORT_EPS_MM;
+  if (x < box.xMin - eps || x + w > box.xMax + eps || y < box.yMin - eps || y + h > box.yMax + eps) {
+    issues.push(`${label} 越出版心：x=${x}, y=${y}, w=${w}, h=${h}（允许 x∈[${box.xMin},${box.xMax}]、y∈[${box.yMin},${box.yMax}] mm，容差 ${eps} mm）`);
+  }
+}
+
+function gradingPackPointIssues(label, point, issues) {
+  const x = Number(point?.x), y = Number(point?.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    issues.push(`${label} 原点坐标缺失或不是数字`);
+    return;
+  }
+  const box = GRADING_EXPORT_BODY_BOX_MM, eps = GRADING_EXPORT_EPS_MM;
+  if (x < box.xMin - eps || x > box.xMax + eps || y < box.yMin - eps || y > box.yMax + eps) {
+    issues.push(`${label} 越出版心：x=${x}, y=${y}（允许 x∈[${box.xMin},${box.xMax}]、y∈[${box.yMin},${box.yMax}] mm）`);
+  }
+}
+
+// 校验 pageCount / 页码 / 版心；opts.pdfPageCount 用于「PDF 与批改包必须同一次导出」的一致性校验。
+function validateGradingPackConsistency(pack, opts = {}) {
+  const issues = [];
+  const pageCount = Number(pack?.pageCount);
+  if (!Number.isInteger(pageCount) || pageCount <= 0) {
+    return { ok: false, pageCount: null, issues: [`批改包 pageCount 为空或无效（${pack?.pageCount}）`] };
+  }
+  if (pack.paper && pack.paper.page_count != null && Number(pack.paper.page_count) !== pageCount) {
+    issues.push(`paper.page_count（${pack.paper.page_count}）与 pageCount（${pageCount}）不一致`);
+  }
+  if (opts.pdfPageCount != null) {
+    const pdfPages = Number(opts.pdfPageCount);
+    if (!Number.isInteger(pdfPages) || pdfPages <= 0) issues.push(`PDF 页数无效（${opts.pdfPageCount}）`);
+    else if (pdfPages !== pageCount) issues.push(`PDF 页数（${pdfPages}）与批改包 pageCount（${pageCount}）不一致`);
+  }
+
+  const grid = pack.objectiveAnswerGrid || null;
+  if (grid) {
+    gradingPackPageIssues('客观题答题框', grid.page, pageCount, issues);
+    gradingPackRectIssues('客观题答题框 rectMm', grid.rectMm || grid.bbox_mm, issues);
+    if (grid.gridOriginMm) gradingPackPointIssues('客观题答题框 gridOriginMm', grid.gridOriginMm, issues);
+  }
+  if (pack.answer_box) {
+    gradingPackPageIssues('answer_box', pack.answer_box.page, pageCount, issues);
+    gradingPackRectIssues('answer_box rectMm', pack.answer_box.rectMm || pack.answer_box.bbox_mm, issues);
+  }
+  for (const [i, box] of (Array.isArray(pack.student_id_boxes) ? pack.student_id_boxes : []).entries()) {
+    gradingPackPageIssues(`student_id_boxes[${i}]`, box.page, pageCount, issues);
+    gradingPackRectIssues(`student_id_boxes[${i}] mm`, box.mm, issues);
+  }
+  for (const [qi, q] of (Array.isArray(pack.questions) ? pack.questions : []).entries()) {
+    const label = `第 ${q?.no ?? qi + 1} 题`;
+    if (q?.page != null) gradingPackPageIssues(label, q.page, pageCount, issues);
+    for (const [bi, box] of (Array.isArray(q?.question_boxes) ? q.question_boxes : []).entries()) {
+      gradingPackPageIssues(`${label} question_boxes[${bi}]`, box.page, pageCount, issues);
+      gradingPackRectIssues(`${label} question_boxes[${bi}] mm`, box.mm, issues);
+    }
+    for (const [bi, blank] of (Array.isArray(q?.blanks) ? q.blanks : []).entries()) {
+      const blankLabel = `${label} 第 ${blank?.index ?? bi + 1} 空`;
+      if (blank?.page != null) gradingPackPageIssues(blankLabel, blank.page, pageCount, issues);
+      if (blank?.mm) gradingPackRectIssues(`${blankLabel} mm`, blank.mm, issues);
+      for (const [ci, box] of (Array.isArray(blank?.boxes) ? blank.boxes : []).entries()) {
+        gradingPackPageIssues(`${blankLabel} boxes[${ci}]`, box.page, pageCount, issues);
+        gradingPackRectIssues(`${blankLabel} boxes[${ci}] mm`, box.mm, issues);
+      }
+    }
+  }
+  return { ok: issues.length === 0, pageCount, issues };
+}
+
+function assertGradingPackConsistent(pack, opts = {}) {
+  const report = validateGradingPackConsistency(pack, opts);
+  if (report.ok) return report;
+  const head = report.issues.slice(0, 8).map(text => `- ${text}`).join('\n');
+  const more = report.issues.length > 8 ? `\n…另有 ${report.issues.length - 8} 项` : '';
+  const hint = opts.pdfPageCount != null && Number(opts.pdfPageCount) !== report.pageCount
+    ? '请在同一个浏览器、同一次导出里重新生成 PDF 与批改包。'
+    : '请在同一次导出里重新生成 PDF 与批改包（页数与坐标必须来自同一次分页测量）。';
+  throw gradingExportBlockedError(
+    `批改包一致性校验未通过，已阻断导出：\n${head}${more}\n${hint}`,
+    'GRADING_PACK_INCONSISTENT'
+  );
+}
+
 function formatQrPayload(paperId, pageNo) {
   return 'BF:' + paperId + ':' + pageNo;
 }
@@ -1901,10 +2040,11 @@ function buildGradingPack(edition, items, opts = {}) {
 // ---------- Continuous A4 Student Layout & Vector PDF Post-Stamping ----------
 
 const GRADING_A4_PRINT_CSS = `
+${BIOFOLIO_FONT_FACE_CSS}
 @page { size: A4; margin: 0; }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: #fff; color: #111; }
-body { font: 12pt/1.45 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Roman", serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font: 12pt/1.45 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .grading-sheet { width: 210mm; height: 297mm; padding: 14mm 15mm 22mm 15mm; display: flex; flex-direction: column; overflow: hidden; page-break-after: always; break-after: page; position: relative; background: #fff; }
 .grading-sheet:last-child { page-break-after: auto; break-after: auto; }
 .hdr-school { flex: none; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1.2mm; margin-bottom: 2mm; border-bottom: 0.5pt solid #999; text-align: center; }
@@ -1935,7 +2075,7 @@ body { font: 12pt/1.45 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Ro
 .id-box-group { display: inline-flex; align-items: center; gap: ${GRADING_ID_BOX_GAP_MM}mm; }
 .id-label { margin-right: 0.5mm; }
 .id-box { display: inline-block; width: ${GRADING_ID_BOX_MM}mm; height: ${GRADING_ID_BOX_MM}mm; border: 0.35mm solid #000; background: #fff; }
-.section-head { margin: 6pt 0 3pt; font-size: 12pt; font-weight: 700; font-family: "Kaiti SC", "KaiTi", "STKaiti", serif; }
+.section-head { margin: 6pt 0 3pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
 .q-item { margin: 0 0 4.5pt; }
 .q-item.q-part-head { margin-bottom: 1.5pt; }
 .q-item.q-part-cont { margin: 0 0 1.5pt; }
@@ -1971,7 +2111,7 @@ body { font: 12pt/1.45 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Ro
 .ans-title-cell { height: 5mm; padding: 0 1mm 0 0.35mm; text-align: left; vertical-align: middle; background: #fafafa; border: 0.75pt solid #000; line-height: 1; white-space: nowrap; overflow: hidden; }
 .ans-grid-probe { font-family: Consolas, "Courier New", monospace; font-size: 2pt; color: #efefef; line-height: 1; margin-right: 0.6mm; user-select: none; }
 .ans-title-text { font-size: 8.5pt; font-weight: 700; color: #111; vertical-align: middle; }
-.ans-no-cell { width: 18mm; min-width: 18mm; max-width: 18mm; height: 5mm; padding: 0; text-align: center; vertical-align: middle; font-size: 9pt; font-weight: 700; font-family: "Times New Roman", serif; color: #111; background: #f2f2f2; border: 0.75pt solid #000; border-bottom: 1pt solid #000; line-height: 1; }
+.ans-no-cell { width: 18mm; min-width: 18mm; max-width: 18mm; height: 5mm; padding: 0; text-align: center; vertical-align: middle; font-size: 9pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; color: #111; background: #f2f2f2; border: 0.75pt solid #000; border-bottom: 1pt solid #000; line-height: 1; }
 .ans-write-cell { width: 18mm; min-width: 18mm; max-width: 18mm; height: 10mm; padding: 0; background: #fff; border: 1pt solid #000; text-align: center; vertical-align: middle; }
 .ans-pad-empty { width: 18mm; min-width: 18mm; max-width: 18mm; padding: 0; background: transparent; border: 0; }
 .ans-after-last-no { border-left: 0.75pt solid #000; }
@@ -2645,6 +2785,9 @@ async function paginateStudentPaper(edition, items, opts = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return {
       pageCount: null,
+      error: '当前环境没有可用的 DOM，无法测量分页',
+      fontReady: null,
+      fontEmbedded: BIOFOLIO_FONT_EMBEDDED,
       pages: [{ pageNo: 1, units }],
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
@@ -2678,6 +2821,7 @@ async function paginateStudentPaper(edition, items, opts = {}) {
   frame.setAttribute('aria-hidden', 'true');
   frame.style.cssText = 'position:fixed;left:-99999px;top:0;width:220mm;height:310mm;border:0;visibility:hidden;pointer-events:none';
   document.body.appendChild(frame);
+  let fontState = { available: false, embedded: BIOFOLIO_FONT_EMBEDDED };
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('分页测量超时')), 15000);
@@ -2689,6 +2833,8 @@ async function paginateStudentPaper(edition, items, opts = {}) {
           if (frame.contentDocument?.fonts?.ready) {
             await Promise.race([frame.contentDocument.fonts.ready, new Promise(r => setTimeout(r, 1500))]);
           }
+          // BIO-011: 测量必须用内嵌字体；否则量出来的是系统回退字形的宽度。
+          fontState = await biofolioEnsureEmbeddedFont(frame.contentDocument);
           resolve();
         } catch (e) { reject(e); }
       };
@@ -2702,10 +2848,15 @@ async function paginateStudentPaper(edition, items, opts = {}) {
     if (refBodyH < 200) {
       return {
         pageCount: null,
+        error: '分页测量容器高度异常（<200px）',
+        fontReady: fontState.available,
+        fontEmbedded: fontState.embedded,
         pages: [{ pageNo: 1, units }],
         questionPages: null,
         answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
         blankAnchors: new Map(),
+        questionBoxes: new Map(),
+        studentIdBoxes: [],
         units
       };
     }
@@ -2816,6 +2967,8 @@ async function paginateStudentPaper(edition, items, opts = {}) {
 
     return {
       pageCount: pages.length,
+      fontReady: fontState.available,
+      fontEmbedded: fontState.embedded,
       pages,
       questionPages,
       answerBox,
@@ -2824,9 +2977,14 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       studentIdBoxes: anchors.studentIdBoxes,
       units
     };
-  } catch {
+  } catch (error) {
+    // 不再静默降级：把原因带出去，导出路径的 assertPaginationReady 会据此中文报错并阻断。
+    console.error('[biofolio] 分页测量失败，已降级为单页（导出会被阻断）：', error);
     return {
       pageCount: null,
+      error: error?.message || String(error || '分页测量失败'),
+      fontReady: fontState.available,
+      fontEmbedded: fontState.embedded,
       pages: [{ pageNo: 1, units }],
       questionPages: null,
       answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
@@ -2876,6 +3034,7 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
     schoolHeader,
     safetyRatio: 0.99
   });
+  assertPaginationReady(layout, '导出学生版 PDF');
   const totalPages = layout.pages.length;
   const leadHtml = buildStudentLeadHtml(edition, items, digits);
   const hdrHtml = schoolHeader ? `<div class="hdr-school">${escapeDoc(schoolHeader)}</div>` : '';
@@ -2896,7 +3055,7 @@ async function buildGradingPrintHtml(edition, items, opts = {}) {
   });
 
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition?.name || '生物试卷')}</title>
 <style>${GRADING_A4_PRINT_CSS}</style>${'</' + 'head>'}<body>${stampedSheets.join('')}</body></html>`;
 }

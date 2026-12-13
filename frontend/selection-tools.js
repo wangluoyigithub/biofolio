@@ -1173,6 +1173,8 @@ const selectionTools = {
           studentIdDigits:this.studentIdDigits,
           title:edition.name
         });
+        // BIO-011 护栏：PDF 页数与批改包 pageCount、页码、版心任一不符就中文报错阻断，不出包。
+        if(result.pack)assertGradingPackConsistent(result.pack,{pdfPageCount:result.pageCount});
         const safeName=(edition.name||'生物试卷').replace(/[\\/:*?"<>|]/g,'_');
         const pdfBlob=new Blob([result.stampedPdfBytes],{type:'application/pdf'});
         const pdfUrl=URL.createObjectURL(pdfBlob),pdfLink=document.createElement('a');
@@ -1217,6 +1219,7 @@ const selectionTools = {
           if(tpl?.file){const extracted=await extractTemplateHeaderText(tpl.file);if(extracted)effectiveHeader=extracted}
         }
         const layout=await paginateStudentPaper(edition,items,{studentIdDigits:this.studentIdDigits,schoolHeader:effectiveHeader,safetyRatio:0.99});
+        assertPaginationReady(layout,'导出批改包');
         const pack=buildGradingPack(edition,items,{
           paperId,
           studentIdDigits:this.studentIdDigits,
@@ -1227,6 +1230,7 @@ const selectionTools = {
           questionBoxes:layout.questionBoxes,
           studentIdBoxes:layout.studentIdBoxes
         });
+        assertGradingPackConsistent(pack);
         if(typeof syncGradingPackSilently==='function'){
           void syncGradingPackSilently(edition.id,pack);
         }
@@ -1255,6 +1259,7 @@ const selectionTools = {
           if(tpl?.file){const extracted=await extractTemplateHeaderText(tpl.file);if(extracted)effectiveHeader=extracted}
         }
         const layout=await paginateStudentPaper(edition,items,{studentIdDigits:this.studentIdDigits,schoolHeader:effectiveHeader,safetyRatio:0.99});
+        assertPaginationReady(layout,'同步批改包');
         const pack=buildGradingPack(edition,items,{
           paperId,
           studentIdDigits:this.studentIdDigits,
@@ -1265,6 +1270,7 @@ const selectionTools = {
           questionBoxes:layout.questionBoxes,
           studentIdBoxes:layout.studentIdBoxes
         });
+        assertGradingPackConsistent(pack);
         await uploadGradingPackToServer(edition.id,pack);
         this.wordNotice={id:edition.id,text:'已同步批改包（卷号 '+paperId+'，共 '+(layout.pageCount||'?')+' 页），阅卷系统可直接免传文件拉取。'};
         this.notify('已同步批改包（卷号 '+paperId+'）');

@@ -1876,12 +1876,13 @@ async function buildEditionPrintHtml(edition, items, mode) {
   }
 
   const baseStyle = `
+${BIOFOLIO_FONT_FACE_CSS}
 * { box-sizing: border-box; }
-body { margin: 0; color: #111; background: #fff; font: 10.5pt/1.65 "Songti SC", "SimSun", "Noto Serif CJK SC", "Times New Roman", serif; }
+body { margin: 0; color: #111; background: #fff; font: 10.5pt/1.65 ${BIOFOLIO_SERIF_FONT_STACK}; }
 .paper-head { text-align: center; margin-bottom: 14pt; padding-bottom: 8pt; border-bottom: 1pt solid #bbb; }
 .paper-head h1 { margin: 0 0 4pt; font-size: 16pt; font-weight: 700; }
 .paper-meta, .student-line { margin: 3pt 0; font-size: 9.5pt; color: #333; }
-.section-head { margin: 14pt 0 8pt; font-size: 12pt; font-weight: 700; font-family: "Kaiti SC", "KaiTi", "STKaiti", serif; break-after: avoid; }
+.section-head { margin: 14pt 0 8pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; break-after: avoid; }
 h2 { font-size: 13pt; margin: 12pt 0 8pt; }
 h3 { font-size: 11pt; margin: 10pt 0 6pt; break-after: avoid; }
 .q-item { margin: 0 0 11pt; break-inside: avoid; }
@@ -1966,7 +1967,7 @@ ${baseStyle}
           return `<div class="print-sheet" data-page="${pageNo}">${(pageNo > 1 && pageNo % 4 === 1) ? hdrHtml : ''}<div class="print-sheet-body">${pBlocks.join('')}</div></div>`;
         }).join('');
         return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition.name || '生物试卷')}</title>
 <style>${sheetCss}</style>${'</' + 'head>'}<body>${sheetsHtml}</body></html>`;
       }
@@ -1976,7 +1977,7 @@ ${baseStyle}
   }
 
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition.name || '生物试卷')}</title>
 <style>
 @page { size: A4; margin: 16mm 18mm; }
@@ -1995,22 +1996,25 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
       schoolHeader: String(gradingOpts.schoolHeader || '').trim(),
       safetyRatio: 0.99
     });
+    assertPaginationReady(layout, '导出学生版 PDF');
     html = await buildGradingPrintHtml(edition, items, { ...gradingOpts, paperId, studentIdDigits: digits, layout });
-    pageCount = layout.pageCount || countPrintSheets(html);
-    if (typeof syncGradingPackSilently === 'function' && typeof buildGradingPack === 'function' && edition?.id) {
-      try {
-        const pack = buildGradingPack(edition, items, {
-          paperId,
-          studentIdDigits: digits,
-          pageCount: layout.pageCount,
-          questionPages: layout.questionPages,
-          answerBox: layout.answerBox,
-          blankAnchors: layout.blankAnchors,
-          questionBoxes: layout.questionBoxes,
-          studentIdBoxes: layout.studentIdBoxes
-        });
-        void syncGradingPackSilently(edition.id, pack);
-      } catch {}
+    pageCount = layout.pageCount;
+    if (typeof buildGradingPack === 'function' && edition?.id) {
+      // 批改包与打印 HTML 必须来自同一次分页测量：sheet 数（即将打印成 PDF 的页数）与 pageCount 不等就阻断。
+      const pack = buildGradingPack(edition, items, {
+        paperId,
+        studentIdDigits: digits,
+        pageCount: layout.pageCount,
+        questionPages: layout.questionPages,
+        answerBox: layout.answerBox,
+        blankAnchors: layout.blankAnchors,
+        questionBoxes: layout.questionBoxes,
+        studentIdBoxes: layout.studentIdBoxes
+      });
+      assertGradingPackConsistent(pack, { pdfPageCount: countPrintSheets(html) });
+      if (typeof syncGradingPackSilently === 'function') {
+        try { void syncGradingPackSilently(edition.id, pack); } catch {}
+      }
     }
   } else {
     html = await buildEditionPrintHtml(edition, items, mode);
