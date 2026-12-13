@@ -2,6 +2,8 @@
 import argparse, base64, json, re
 from pathlib import Path
 root = Path(__file__).resolve().parents[1]
+FONT_PLACEHOLDER = 'BIOFOLIO_EMBEDDED_FONT_WOFF2_B64 = BIOFOLIO_FONT_PLACEHOLDER;'
+FONT_FILE = root/'third_party/fonts/BiofolioNotoSerifSC-Regular.woff2'
 parser = argparse.ArgumentParser()
 parser.add_argument('--seed', type=Path)
 parser.add_argument('--out', type=Path, default=Path('library.html'))
@@ -19,6 +21,13 @@ def inline(m):
     tag=f'<script data-lib="{lib}">' if lib else '<script>'
     return tag+code.replace('</script','<\\/script')+'</script>'
 page=re.sub(r'<script src="([^"]+)"></script>',inline,page)
+# BIO-011: inline the OFL subset font as a base64 data URI so print iframes never depend on
+# system fonts (same font name -> different fallback glyphs across machines = page drift).
+if not FONT_FILE.is_file():
+    raise SystemExit('missing embedded font: ' + str(FONT_FILE))
+if page.count(FONT_PLACEHOLDER) != 1:
+    raise SystemExit('expected exactly one embedded-font assignment in frontend/selection-fonts.js, found ' + str(page.count(FONT_PLACEHOLDER)))
+page = page.replace(FONT_PLACEHOLDER, "BIOFOLIO_EMBEDDED_FONT_WOFF2_B64 = '" + base64.b64encode(FONT_FILE.read_bytes()).decode() + "';")
 viewer = ''.join('<script nonce="reader">'+(root/'third_party'/file).read_text().replace('</script','<\\/script')+'</script>' for file in ['jszip.min.js','docx-preview.min.js'])
 head = '<script id="paper-data" type="application/json">'+json.dumps(seed,ensure_ascii=False).replace('<','\\u003c')+'</script>'
 head += '<script id="word-libraries" type="text/plain">'+base64.b64encode(viewer.encode()).decode()+'</script>'
