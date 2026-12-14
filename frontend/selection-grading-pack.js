@@ -4,6 +4,8 @@
 // 5/5/10mm rows) with single BFGRID0 anchor, 15mm vector footer QR (pdf-lib drawRectangle,
 // for 260x368 正度 8K @ 300 DPI), single-section grading Word (.docx), and one-click
 // .docx/.pdf sealing with BFGRID0 missing safety blocker.
+// BIO-013: 非选择题（blank / drawing）增量输出 scoring_points（给分点 + 分值 + 关键词），
+// 只从既有评分细则派生，解析不出就不加字段；schemaVersion 仍为 2.1，版面不变。
 const BUILTIN_GRADING_FORMAT_ID = '__grading__';
 const DEFAULT_STUDENT_ID_DIGITS = 4;
 const GRADING_SCHEMA_VERSION = '2.1';
@@ -1603,6 +1605,135 @@ function parseDrawingElements(note, parts) {
   return { elements, aligned: true };
 }
 
+// ---------- BIO-013: subjective scoring points (scoring_points) ----------
+// 非选择题（blank / drawing）在既有评分细则上追加给分点，供 exam-grader（EG-032 M6）
+// 喂 AI 判分与复核页展示。数据只从 rule.note（经 parseBlankRuleLines -> blanks[].rule_text）、
+// rule.parts（-> blanks[].score）、blanks[].accepted、作图要素派生；解析不出给分点就不加字段。
+const SCORING_POINT_TEXT_MAX = 80;
+const SCORING_KEYWORD_MAX = 32;
+const SCORING_KEYWORD_LIMIT = 6;
+const SCORING_NEGATIVE_RE = /(?:给\s*0\s*分|得\s*0\s*分|记\s*0\s*分|计\s*0\s*分|0\s*分|不给分|不得分|不计分|扣\s*\d|错答|错写|错别字|写错|漏写|少答|未答|合理即可|意思相近|言之有理)/;
+// 开放式表述（"合理即可""答出两点"…）不是可判分的给分点，解析到这种文本一律不落字段。
+const SCORING_OPEN_RE = /^(?:合理即可|合理给分|合理即给分|意思相近|意思对即可|言之有理|答出任意|任答|答出[两二三四五六七八九\d]点|符合题意|酌情给分)/;
+
+function stripScoringPointPrefix(text) {
+  return String(text || '')
+    .replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[)）]\s*$/, '')
+    .replace(/^(?:第\s*[一二三四五六七八九十\d]+\s*(?:空|要素|点)(?:\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[)）])?\s*[:：]?|[（(]\s*\d+\s*[)）]\s*[:：]?|[①②③④⑤⑥⑦⑧⑨⑩]\s*[:：]?|\d+\s*[.．、:：]\s*)/, '')
+    .replace(/(?:均)?(?:给|得)\s*(?:满分|\d+(?:\.\d+)?\s*分)$/, '')
+    .trim();
+}
+
+function cleanScoringPointText(text) {
+  return stripScoringPointPrefix(text)
+    .replace(/即可(?:给分|得分)?$/, '')
+    .trim()
+    .slice(0, SCORING_POINT_TEXT_MAX);
+}
+
+// 开放式表述必须在去掉"即可"之前判定，否则"合理即可"会被清洗成"合理"而误当成给分点。
+function isOpenScoringText(text) {
+  return SCORING_OPEN_RE.test(stripScoringPointPrefix(text));
+}
+
+// 只在括号外拆词，避免「（或蒸馏水）」这类括号内可选说法被切成半截。
+function scoringKeywordSeeds(text) {
+  const raw = String(text || '');
+  if (!raw) return [];
+  const depths = buildBracketDepthMap(raw);
+  const out = [];
+  let buf = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const isSep = ch === '、' || ch === '，' || ch === ',' || ch === '；' || ch === ';' ||
+      ch === '/' || ch === '／' || ch === '和' || ch === '与' || ch === '及' || ch === '或';
+    if (isSep && depths[i] === 0) {
+      const piece = buf.trim();
+      if (piece) out.push(piece);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function pushScoringKeyword(out, value) {
+  if (out.length >= SCORING_KEYWORD_LIMIT) return;
+  const clean = String(value || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:答出|写出|回答|填)\s*/, '')
+    .replace(/\s*(?:即可给分|即可得分|即可|给分|得分)$/, '')
+    .trim();
+  if (!clean || clean.length > SCORING_KEYWORD_MAX) return;
+  if (SCORING_NEGATIVE_RE.test(clean) || SCORING_OPEN_RE.test(clean)) return;
+  if (out.includes(clean)) return;
+  out.push(clean);
+}
+
+// keywords 只从 accepted 答案与给分点文本里提炼：先把标准答案拆成原子词（短词优先），
+// 再补上 accepted 里的其它可接受说法，最后兜底用给分点文本自身。
+function buildScoringKeywords(accepted, pointText) {
+  const out = [];
+  for (const piece of scoringKeywordSeeds(accepted[0] || '')) pushScoringKeyword(out, piece);
+  for (const seed of accepted) {
+    for (const piece of scoringKeywordSeeds(seed)) pushScoringKeyword(out, piece);
+    pushScoringKeyword(out, seed);
+  }
+  if (!out.length) for (const piece of scoringKeywordSeeds(pointText)) pushScoringKeyword(out, piece);
+  if (!out.length) pushScoringKeyword(out, pointText);
+  return out;
+}
+
+// 一个空 = 一个给分点；rule_text 优先当作给分点描述，缺失时用标准答案（accepted[0]）描述。
+function scoringPointForBlank(blank, pointPrefix) {
+  const score = Number(blank?.score);
+  if (!Number.isFinite(score) || score <= 0) return null;
+  const ruleText = String(blank?.rule_text || '').trim();
+  const accepted = Array.isArray(blank?.accepted) ? blank.accepted.filter(Boolean) : [];
+  const cleanedRule = cleanScoringPointText(ruleText);
+  const usableRule = cleanedRule && !isOpenScoringText(ruleText) ? cleanedRule : '';
+  const fromRule = usableRule ? extractAcceptedAnswers(ruleText, score) : [];
+  const canonical = accepted[0] || fromRule[0] || '';
+  const pointText = usableRule || (canonical ? `${pointPrefix}：${canonical}` : '');
+  if (!pointText) return null;
+  const keywords = buildScoringKeywords([...fromRule, ...accepted], pointText);
+  if (!keywords.length) return null;
+  return { point: pointText, score, keywords };
+}
+
+function buildBlankScoringPoints(blanks) {
+  const out = [];
+  (Array.isArray(blanks) ? blanks : []).forEach((blank, i) => {
+    const point = scoringPointForBlank(blank, `第 ${blank?.index ?? i + 1} 空`);
+    if (point) out.push(point);
+  });
+  return out;
+}
+
+function buildDrawingScoringPoints(elements) {
+  const out = [];
+  (Array.isArray(elements) ? elements : []).forEach((element, i) => {
+    const score = Number(element?.score);
+    if (!Number.isFinite(score) || score <= 0) return;
+    const ruleText = String(element?.rule_text || '').trim();
+    const name = String(element?.name || '').trim();
+    const cleanedRule = cleanScoringPointText(ruleText);
+    const usableRule = cleanedRule && !isOpenScoringText(ruleText) ? cleanedRule : '';
+    // parseDrawingElements 的占位名（"作图要素 N"）不算可判分文本，没有评分细则就不落字段。
+    const usableName = name && !/^作图要素\s*\d+$/.test(name) ? name : '';
+    const pointText = usableRule || usableName;
+    if (!pointText) return;
+    const fromRule = usableRule ? extractAcceptedAnswers(ruleText, score) : [];
+    const keywords = buildScoringKeywords(fromRule, pointText);
+    if (!keywords.length) return;
+    out.push({ point: pointText, score, keywords });
+  });
+  return out;
+}
+
 function defaultObjectiveRule(kind, points, partial) {
   if (kind === 0) return '判断正确得 ' + points + ' 分，错误或未答得 0 分。';
   if (kind === 1) return '选对得 ' + points + ' 分，错选或未选得 0 分。';
@@ -1956,6 +2087,8 @@ function buildGradingPack(edition, items, opts = {}) {
       if (rawAnswerText) entry.reference_answer = rawAnswerText;
       const drawingBoxes = questionBoxFields(questionBoxes, idx);
       if (drawingBoxes.length) entry.question_boxes = drawingBoxes;
+      const drawingScoringPoints = buildDrawingScoringPoints(parsed.elements);
+      if (drawingScoringPoints.length) entry.scoring_points = drawingScoringPoints;
       return entry;
     }
 
@@ -1990,6 +2123,8 @@ function buildGradingPack(edition, items, opts = {}) {
     if (rawAnswerText) entry.reference_answer = rawAnswerText;
     const blankQuestionBoxes = questionBoxFields(questionBoxes, idx);
     if (blankQuestionBoxes.length) entry.question_boxes = blankQuestionBoxes;
+    const blankScoringPoints = buildBlankScoringPoints(blanks);
+    if (blankScoringPoints.length) entry.scoring_points = blankScoringPoints;
     return entry;
   });
 
