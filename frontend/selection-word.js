@@ -475,8 +475,6 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
     blocks.push(...makeStudentIdBoxWordBlocks(gradingOpts.studentIdDigits));
   }
   if(mode==='answers')blocks.push(...await answerKeyBlocks(items,grading,heading,secPart));
-  const choiceEntries=studentGrading?collectChoiceBoxEntries(edition,items):[];
-  const lastChoiceIdx=choiceEntries.length?choiceEntries[choiceEntries.length-1].qIndex:-1;
   const headings=mode==='answers'?new Map():new Map(paperSections(items.map(item=>item.q),grading).map(group=>[group.questions[0].id,group.title]));
   for(const [i,item] of (mode==='answers'?[]:items).entries()){
     if(headings.has(item.q.id))blocks.push(secPart(headings.get(item.q.id)));
@@ -502,9 +500,6 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
       blocks.push(...await wordBlocks(item.answer,'【答案】'),...await wordBlocks(item.analysis,'【解析】'));
       if(rule)blocks.push(...await wordBlocks(plainBlocks(markScheme(grading,item.q.id)+(rule.note?'\n'+rule.note:'')),'【评分细则】'));
       if(item.source)blocks.push(...await wordBlocks(plainBlocks(item.source),'【来源】'));
-    }
-    if(studentGrading && i===lastChoiceIdx && choiceEntries.length){
-      blocks.push(...makeChoiceAnswerBoxWordBlocks(choiceEntries));
     }
   }
   if(effectiveTemplate){

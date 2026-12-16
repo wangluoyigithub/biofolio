@@ -1,11 +1,14 @@
 // Grading pack JSON v2.1 export, deterministic paper_id, 3-tier image bounding box
 // (choice 95x48mm / subjective 140x65mm / subjective-lg 165x85mm + 1.25x@150DPI cap +
-// tall-stack h/w>1.35 -> 105x85mm), 180mm 10-col objective answer grid (18mm wide,
-// 5/5/10mm rows) with single BFGRID0 anchor, 15mm vector footer QR (pdf-lib drawRectangle,
+// tall-stack h/w>1.35 -> 105x85mm), 15mm vector footer QR (pdf-lib drawRectangle,
 // for 260x368 正度 8K @ 300 DPI), single-section grading Word (.docx), and one-click
-// .docx/.pdf sealing with BFGRID0 missing safety blocker.
+// .docx/.pdf sealing.
+// BIO-012: choice answers are marked directly on option square brackets (mark_style=bracket_letter_v1,
+// choice_marks_with_mm) instead of a separate 10-column answer grid.
 // BIO-013: 非选择题（blank / drawing）增量输出 scoring_points（给分点 + 分值 + 关键词），
 // 只从既有评分细则派生，解析不出就不加字段；schemaVersion 仍为 2.1，版面不变。
+// BIO-014: 退役 BFGRID0 / answer_box / objectiveAnswerGrid（洛一 2026-12-16 明确去掉选择题答题栏）；
+// 旧包仍可被解读校验，新包不再输出这两个字段。
 const BUILTIN_GRADING_FORMAT_ID = '__grading__';
 const DEFAULT_STUDENT_ID_DIGITS = 4;
 const GRADING_SCHEMA_VERSION = '2.1';
@@ -62,14 +65,6 @@ const GRADING_IMG_MAX_HEIGHT_MM = GRADING_IMG_TIER_LIMITS['subjective-lg'].maxH;
 const EMU_PER_MM = 36000;
 const EMU_PER_PX96 = 9525; // docx.js multiplies transformation.{width,height} by 9525 EMU
 
-const CHOICE_GRID_COLS = 10;
-const CHOICE_GRID_CELL_W_MM = 18;
-const CHOICE_GRID_TITLE_H_MM = 5;
-const CHOICE_GRID_HEADER_H_MM = 5;
-const CHOICE_GRID_WRITE_H_MM = 10;
-const GRID_ANCHOR_TOKEN = 'BFGRID0';
-// Calibrated baseline-to-row-top offset for BFGRID0 inside the 5.0mm exact Title Row
-const GRID_ANCHOR_BASELINE_FROM_TOP_MM = 4.15;
 
 function normalizeStudentIdDigits(value) {
   const n = Math.round(Number(value));
@@ -1740,7 +1735,7 @@ function defaultObjectiveRule(kind, points, partial) {
   return '全选对得 ' + points + ' 分，漏选且无错选得 ' + partial + ' 分，错选或未选得 0 分。';
 }
 
-// ---------- Objective Answer Grid (180mm 10-Col x 18mm + BFGRID0 Single Anchor) ----------
+// ---------- Page coordinate helpers (mm <-> normalised page rect) ----------
 
 function roundCoord4(v) {
   return Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 10000) / 10000;
@@ -1748,15 +1743,6 @@ function roundCoord4(v) {
 
 function roundMm2(v) {
   return Math.round((Number(v) || 0) * 100) / 100;
-}
-
-function toAnchorNormRect(rectMm) {
-  return {
-    nx: roundCoord4((rectMm.x - GRADING_ANCHOR_TL_CENTER_MM[0]) / GRADING_ANCHOR_REF_W_MM),
-    ny: roundCoord4((rectMm.y - GRADING_ANCHOR_TL_CENTER_MM[1]) / GRADING_ANCHOR_REF_H_MM),
-    nw: roundCoord4(rectMm.w / GRADING_ANCHOR_REF_W_MM),
-    nh: roundCoord4(rectMm.h / GRADING_ANCHOR_REF_H_MM)
-  };
 }
 
 // Page-normalised rect: origin at the A4 logical page top-left, divided by 210/297 mm.
@@ -1806,175 +1792,6 @@ function buildScanSpec() {
   };
 }
 
-function collectChoiceBoxEntries(edition, items) {
-  const grading = edition?.grading || null;
-  const entries = [];
-  for (let i = 0; i < items.length; i++) {
-    const q = items[i].q;
-    const rule = grading?.items?.[q.id] || null;
-    const kind = rule ? rule.kind : basketSection(q);
-    if (kind === 0 || kind === 1 || kind === 2) {
-      const type = kind === 0 ? 'judge' : kind === 1 ? 'single' : 'multiple';
-      const score = rule?.points ?? (kind === 0 ? (grading?.judgment ?? 1) : kind === 1 ? (grading?.single ?? 2) : (grading?.multi ?? 3));
-      const rawAns = htmlToPlainText(items[i].answer || '');
-      const answer = kind === 0 ? normalizeJudgmentAnswer(rawAns) : normalizeChoiceAnswer(rawAns);
-      entries.push({ no: i + 1, qIndex: i, qId: q.id || '', kind, type, score, answer });
-    }
-  }
-  return entries;
-}
-
-function computeChoiceBoxGridGeometry(count) {
-  if (!count || count <= 0) return null;
-  const cols = CHOICE_GRID_COLS;
-  const rows = Math.ceil(count / cols);
-  return {
-    count,
-    rows,
-    cols,
-    cellWMm: CHOICE_GRID_CELL_W_MM,
-    titleHMm: CHOICE_GRID_TITLE_H_MM,
-    labelHMm: CHOICE_GRID_HEADER_H_MM,
-    cellHMm: CHOICE_GRID_WRITE_H_MM
-  };
-}
-
-function buildChoiceBoxInstruction(entries) {
-  const kinds = new Set(entries.map(e => e.kind));
-  const hints = [];
-  if (kinds.has(1)) hints.push('单选填 A-D');
-  if (kinds.has(2)) hints.push('多选如 AC');
-  if (kinds.has(0)) hints.push('判断填 T/F');
-  const detail = hints.length ? hints.join('，') : '每格手写大写字母';
-  return `选择题答题栏（${detail}，请工整填写于框内）`;
-}
-
-function buildChoiceAnswerBoxHtml(entries) {
-  if (!entries || !entries.length) return '';
-  const geom = computeChoiceBoxGridGeometry(entries.length);
-  const tip = buildChoiceBoxInstruction(entries);
-  const trs = [
-    `<tr class="ans-title-row"><th colspan="${geom.cols}" class="ans-title-cell"><span class="ans-grid-probe">${GRID_ANCHOR_TOKEN}</span><span class="ans-title-text">${escapeDoc(tip)}</span></th></tr>`
-  ];
-  for (let r = 0; r < geom.rows; r++) {
-    const noCells = [];
-    const writeCells = [];
-    for (let c = 0; c < geom.cols; c++) {
-      const idx = r * geom.cols + c;
-      const entry = idx < entries.length ? entries[idx] : null;
-      if (entry) {
-        noCells.push(`<th class="ans-no-cell">${entry.no}</th>`);
-        writeCells.push(`<td class="ans-write-cell" data-qno="${entry.no}" data-qid="${escapeDoc(entry.qId)}" data-qtype="${entry.type}" data-score="${entry.score}" data-row="${r}" data-col="${c}"></td>`);
-      } else {
-        const isAfterLast = idx === entries.length;
-        noCells.push(`<th class="ans-pad-empty${isAfterLast ? ' ans-after-last-no' : ''}"></th>`);
-        writeCells.push(`<td class="ans-pad-empty${isAfterLast ? ' ans-after-last-write' : ''}"></td>`);
-      }
-    }
-    trs.push(`<tr class="ans-no-row">${noCells.join('')}</tr>`);
-    trs.push(`<tr class="ans-write-row" data-ans-row="${r}">${writeCells.join('')}</tr>`);
-  }
-  return `<div class="choice-ans-wrap" id="bf-choice-answer-box">
-    <table class="choice-ans-grid" id="bf-choice-ans-grid">${trs.join('')}</table>
-  </div>`;
-}
-
-// Derives exact handwriting cell coordinates from gridOriginMm = (originX, titleRowTopY)
-// where Title Row = 5.0mm, Number Row = 5.0mm, Handwriting Row = 10.0mm, Cell Width = 18.0mm.
-function buildAnswerBoxFromGridOriginMm(entries, pageNo, gridOriginXMm, gridOriginYMm) {
-  if (!entries || !entries.length) return null;
-  const geom = computeChoiceBoxGridGeometry(entries.length);
-  const cellWMm = geom.cellWMm;       // 18.0mm
-  const titleHMm = geom.titleHMm;     // 5.0mm
-  const headerHMm = geom.labelHMm;    // 5.0mm
-  const cellHMm = geom.cellHMm;       // 10.0mm
-  const writeRow0TopMm = gridOriginYMm + titleHMm + headerHMm; // +10.0mm
-  const rowGapMm = geom.rows > 1 ? headerHMm : 0;
-  const pitchYMm = cellHMm + headerHMm; // 15.0mm
-  const totalWMm = geom.cols * cellWMm; // 180.0mm
-  const totalWriteHMm = geom.rows * cellHMm + Math.max(0, geom.rows - 1) * headerHMm;
-  const gridOriginMm = { x: roundMm2(gridOriginXMm), y: roundMm2(gridOriginYMm) };
-
-  const cells = entries.map((e, idx) => {
-    const r = Math.floor(idx / geom.cols);
-    const c = idx % geom.cols;
-    const cxMm = gridOriginXMm + c * cellWMm;
-    const cyMm = writeRow0TopMm + r * pitchYMm;
-    const rectMm = { x: roundMm2(cxMm), y: roundMm2(cyMm), w: roundMm2(cellWMm), h: roundMm2(cellHMm) };
-    const normRect = toAnchorNormRect(rectMm);
-    return {
-      no: e.no,
-      qIndex: e.no,
-      qId: e.qId || '',
-      type: e.type,
-      qType: e.type,
-      answer: e.answer || '',
-      score: e.score,
-      row: r,
-      col: c,
-      rectMm,
-      normRect,
-      x: roundCoord4(cxMm / 210),
-      y: roundCoord4(cyMm / 297),
-      w: roundCoord4(cellWMm / 210),
-      h: roundCoord4(cellHMm / 297),
-      bbox_mm: rectMm
-    };
-  });
-
-  const boxRectMm = { x: roundMm2(gridOriginXMm), y: roundMm2(writeRow0TopMm), w: roundMm2(totalWMm), h: roundMm2(totalWriteHMm) };
-  const boxNormRect = toAnchorNormRect(boxRectMm);
-  const bbox = {
-    x: roundCoord4(gridOriginXMm / 210),
-    y: roundCoord4(writeRow0TopMm / 297),
-    w: roundCoord4(totalWMm / 210),
-    h: roundCoord4(totalWriteHMm / 297)
-  };
-  return {
-    anchorToken: GRID_ANCHOR_TOKEN,
-    page: pageNo,
-    coord_system: 'anchor_norm_rect',
-    gridOriginMm,
-    columnsPerRow: geom.cols,
-    rows: geom.rows,
-    cols: geom.cols,
-    cellWidthMm: cellWMm,
-    titleHeightMm: titleHMm,
-    headerHeightMm: headerHMm,
-    writeBoxHeightMm: cellHMm,
-    cell_w_mm: cellWMm,
-    title_h_mm: titleHMm,
-    header_h_mm: headerHMm,
-    cell_h_mm: cellHMm,
-    row_gap_mm: roundMm2(rowGapMm),
-    rectMm: boxRectMm,
-    normRect: boxNormRect,
-    x: bbox.x,
-    y: bbox.y,
-    w: bbox.w,
-    h: bbox.h,
-    bbox,
-    bbox_mm: boxRectMm,
-    cell_w: roundCoord4(cellWMm / 210),
-    cell_h: roundCoord4(cellHMm / 297),
-    col_gap: 0,
-    row_gap: roundCoord4(rowGapMm / 297),
-    question_nos: entries.map(e => e.no),
-    cells
-  };
-}
-
-// Keep alias compatible with callers passing writeRow0TopMm directly
-function buildAnswerBoxFromOriginMm(entries, pageNo, originXMm, writeRow0TopMm) {
-  return buildAnswerBoxFromGridOriginMm(entries, pageNo, originXMm, writeRow0TopMm - CHOICE_GRID_TITLE_H_MM - CHOICE_GRID_HEADER_H_MM);
-}
-
-function buildFallbackAnswerBoxMeta(entries, pageNo = 1) {
-  return buildAnswerBoxFromGridOriginMm(entries, pageNo, GRADING_PAGE_MARGIN_SIDE_MM, 170);
-}
-
-// Additive per-blank page geometry (schemaVersion 2.1): page + mm + normRect + boxes.
-// Returns nothing when the blank could not be located, so old consumers see the old shape.
 function blankAnchorFields(blankAnchors, questionNo, blankIndex) {
   if (!blankAnchors || typeof blankAnchors.get !== 'function') return {};
   const anchor = blankAnchors.get(questionNo + ':' + blankIndex);
@@ -2015,12 +1832,6 @@ function buildGradingPack(edition, items, opts = {}) {
   const choiceMarksWithMm = Array.isArray(opts.choiceMarksWithMm) ? opts.choiceMarksWithMm : null;
   const pageCount = Number.isInteger(opts.pageCount) && opts.pageCount > 0 ? opts.pageCount : null;
   const generatedAt = opts.generatedAt || isoLocalTimestamp();
-  const choiceEntries = collectChoiceBoxEntries(edition, items);
-  const hasAnswerBox = choiceEntries.length > 0;
-  const answerBox = hasAnswerBox
-    ? (opts.answerBox || buildFallbackAnswerBoxMeta(choiceEntries, pageCount || 1))
-    : null;
-
   let computedTotal = 0;
   const questions = items.map((item, idx) => {
     const q = item.q;
@@ -2052,7 +1863,7 @@ function buildGradingPack(edition, items, opts = {}) {
         score: points,
         page,
         answer,
-        answer_source: 'answer_box',
+        answer_source: 'choice_marks_with_mm',
         grading_rule: rule ? markScheme(grading, q.id) : defaultObjectiveRule(kind, points, partial)
       };
       if (kind === 2) entry.partial_score = partial;
@@ -2131,22 +1942,6 @@ function buildGradingPack(edition, items, opts = {}) {
   const anchorsMm = buildAnchorsMmSpec();
   const footerQrMm = buildFooterQrMmSpec();
   const scanSpec = buildScanSpec();
-  const objectiveAnswerGrid = answerBox ? {
-    anchorToken: GRID_ANCHOR_TOKEN,
-    page: answerBox.page,
-    gridOriginMm: answerBox.gridOriginMm || {
-      x: roundMm2((answerBox.rectMm || answerBox.bbox_mm).x),
-      y: roundMm2((answerBox.rectMm || answerBox.bbox_mm).y - CHOICE_GRID_TITLE_H_MM - CHOICE_GRID_HEADER_H_MM)
-    },
-    columnsPerRow: answerBox.cols,
-    cellWidthMm: answerBox.cell_w_mm,
-    titleHeightMm: answerBox.title_h_mm ?? CHOICE_GRID_TITLE_H_MM,
-    headerHeightMm: answerBox.header_h_mm ?? CHOICE_GRID_HEADER_H_MM,
-    writeBoxHeightMm: answerBox.cell_h_mm,
-    rectMm: answerBox.rectMm || answerBox.bbox_mm,
-    normRect: answerBox.normRect || toAnchorNormRect(answerBox.rectMm || answerBox.bbox_mm),
-    cells: answerBox.cells
-  } : null;
 
   return {
     schemaVersion: GRADING_SCHEMA_VERSION,
@@ -2184,8 +1979,6 @@ function buildGradingPack(edition, items, opts = {}) {
       },
       generated_at: generatedAt
     },
-    answer_box: answerBox,
-    objectiveAnswerGrid,
     mark_style: OMR_MARK_STYLE,
     ...(idMarksWithMm && idMarksWithMm.length ? { id_marks_with_mm: idMarksWithMm } : {}),
     ...(choiceMarksWithMm && choiceMarksWithMm.length ? { choice_marks_with_mm: choiceMarksWithMm } : {}),
@@ -2287,16 +2080,6 @@ body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .doc table.fig-pair-table { width: 100%; table-layout: fixed; margin: 2pt 0; border: 0; }
 .doc table.fig-pair-table td { width: 50%; border: 0; padding: 0 1.5mm; text-align: center; vertical-align: middle; }
 .doc table.fig-pair-table td img { display: inline-block; margin: 0 auto; }
-.choice-ans-wrap { margin: 2mm 0 2.5mm; width: 180mm; }
-.choice-ans-grid { width: 180mm; border-collapse: collapse; table-layout: fixed; margin: 0; }
-.ans-title-cell { height: 5mm; padding: 0 1mm 0 0.35mm; text-align: left; vertical-align: middle; background: #fafafa; border: 0.75pt solid #000; line-height: 1; white-space: nowrap; overflow: hidden; }
-.ans-grid-probe { font-family: Consolas, "Courier New", monospace; font-size: 2pt; color: #efefef; line-height: 1; margin-right: 0.6mm; user-select: none; }
-.ans-title-text { font-size: 8.5pt; font-weight: 700; color: #111; vertical-align: middle; }
-.ans-no-cell { width: 18mm; min-width: 18mm; max-width: 18mm; height: 5mm; padding: 0; text-align: center; vertical-align: middle; font-size: 9pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; color: #111; background: #f2f2f2; border: 0.75pt solid #000; border-bottom: 1pt solid #000; line-height: 1; }
-.ans-write-cell { width: 18mm; min-width: 18mm; max-width: 18mm; height: 10mm; padding: 0; background: #fff; border: 1pt solid #000; text-align: center; vertical-align: middle; }
-.ans-pad-empty { width: 18mm; min-width: 18mm; max-width: 18mm; padding: 0; background: transparent; border: 0; }
-.ans-after-last-no { border-left: 0.75pt solid #000; }
-.ans-after-last-write { border-left: 1pt solid #000; }
 `;
 
 function buildOmrBracketHtml(label, cls = '', attrs = '') {
@@ -2706,8 +2489,6 @@ function decorateChoiceBracketOptionsHtml(html, questionNo) {
 async function prepareStudentFlowUnits(edition, items) {
   const grading = edition?.grading;
   const headings = new Map(paperSections(items.map(it => it.q), grading).map(g => [g.questions[0].id, g.title]));
-  const choiceEntries = collectChoiceBoxEntries(edition, items);
-  const lastChoiceIdx = choiceEntries.length ? choiceEntries[choiceEntries.length - 1].qIndex : -1;
   const units = [];
 
   for (let i = 0; i < items.length; i++) {
@@ -2776,138 +2557,8 @@ async function prepareStudentFlowUnits(edition, items) {
         html: `<article class="q-item" data-qi="${i}"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${anchoredFace}</div></div></article>`
       });
     }
-
-    if (i === lastChoiceIdx && choiceEntries.length) {
-      units.push({
-        kind: 'answer_box',
-        choiceEntries,
-        html: buildChoiceAnswerBoxHtml(choiceEntries)
-      });
-    }
   }
   return units;
-}
-
-function measureChoiceAnswerBoxInPage(doc, refPage, pageNo, choiceEntries) {
-  if (!choiceEntries || !choiceEntries.length) return null;
-  const pageRect = refPage.getBoundingClientRect();
-  if (!pageRect.width || !pageRect.height) return buildFallbackAnswerBoxMeta(choiceEntries, pageNo);
-  const cellNodes = Array.from(refPage.querySelectorAll('td.ans-write-cell[data-qno]'));
-  if (cellNodes.length !== choiceEntries.length) return buildFallbackAnswerBoxMeta(choiceEntries, pageNo);
-
-  const geom = computeChoiceBoxGridGeometry(choiceEntries.length);
-  const titleCell = refPage.querySelector('th.ans-title-cell');
-  const gridTbl = refPage.querySelector('#bf-choice-ans-grid');
-  const titleRect = (titleCell || gridTbl)?.getBoundingClientRect();
-  let minL = Infinity, minT = Infinity, maxB = -Infinity;
-  const rowTops = new Map();
-  const rowBottoms = new Map();
-  for (const td of cellNodes) {
-    const r = td.getBoundingClientRect();
-    minL = Math.min(minL, r.left - pageRect.left);
-    minT = Math.min(minT, r.top - pageRect.top);
-    maxB = Math.max(maxB, r.bottom - pageRect.top);
-  }
-  const gridOriginMm = titleRect
-    ? {
-        x: roundMm2(((titleRect.left - pageRect.left) / pageRect.width) * 210),
-        y: roundMm2(((titleRect.top - pageRect.top) / pageRect.height) * 297)
-      }
-    : {
-        x: roundMm2((minL / pageRect.width) * 210),
-        y: roundMm2(((minT / pageRect.height) * 297) - CHOICE_GRID_TITLE_H_MM - CHOICE_GRID_HEADER_H_MM)
-      };
-
-  const cells = cellNodes.map((td, idx) => {
-    const r = td.getBoundingClientRect();
-    const left = r.left - pageRect.left;
-    const top = r.top - pageRect.top;
-    const bottom = r.bottom - pageRect.top;
-    const rowIdx = Number(td.getAttribute('data-row') || Math.floor(idx / geom.cols));
-    const colIdx = Number(td.getAttribute('data-col') || (idx % geom.cols));
-    if (!rowTops.has(rowIdx)) rowTops.set(rowIdx, top);
-    if (!rowBottoms.has(rowIdx)) rowBottoms.set(rowIdx, bottom);
-
-    const nx = left / pageRect.width;
-    const ny = top / pageRect.height;
-    const nw = r.width / pageRect.width;
-    const nh = r.height / pageRect.height;
-    const rectMm = {
-      x: roundMm2(nx * 210),
-      y: roundMm2(ny * 297),
-      w: roundMm2(nw * 210),
-      h: roundMm2(nh * 297)
-    };
-    const e = choiceEntries[idx];
-    return {
-      no: Number(td.getAttribute('data-qno') || e.no),
-      qIndex: Number(td.getAttribute('data-qno') || e.no),
-      qId: td.getAttribute('data-qid') || e.qId || '',
-      type: td.getAttribute('data-qtype') || e.type,
-      qType: td.getAttribute('data-qtype') || e.type,
-      answer: e.answer || '',
-      score: e.score,
-      row: rowIdx,
-      col: colIdx,
-      rectMm,
-      normRect: toAnchorNormRect(rectMm),
-      x: roundCoord4(nx),
-      y: roundCoord4(ny),
-      w: roundCoord4(nw),
-      h: roundCoord4(nh),
-      bbox_mm: rectMm
-    };
-  });
-
-  const gridWidthPx = gridTbl ? gridTbl.getBoundingClientRect().width : (cells[0].w * pageRect.width * geom.cols);
-  const bx = roundCoord4(minL / pageRect.width);
-  const by = roundCoord4(minT / pageRect.height);
-  const bw = roundCoord4(gridWidthPx / pageRect.width);
-  const bh = roundCoord4((maxB - minT) / pageRect.height);
-  const boxRectMm = {
-    x: roundMm2((minL / pageRect.width) * 210),
-    y: roundMm2((minT / pageRect.height) * 297),
-    w: roundMm2((gridWidthPx / pageRect.width) * 210),
-    h: roundMm2(((maxB - minT) / pageRect.height) * 297)
-  };
-  const firstCell = cells[0];
-  let rowGapNorm = 0;
-  if (geom.rows > 1 && rowTops.has(1) && rowBottoms.has(0)) {
-    rowGapNorm = Math.max(0, (rowTops.get(1) - rowBottoms.get(0)) / pageRect.height);
-  }
-
-  return {
-    anchorToken: GRID_ANCHOR_TOKEN,
-    page: pageNo,
-    coord_system: 'anchor_norm_rect',
-    gridOriginMm,
-    columnsPerRow: geom.cols,
-    rows: geom.rows,
-    cols: geom.cols,
-    cellWidthMm: firstCell.rectMm.w,
-    titleHeightMm: CHOICE_GRID_TITLE_H_MM,
-    headerHeightMm: CHOICE_GRID_HEADER_H_MM,
-    writeBoxHeightMm: firstCell.rectMm.h,
-    cell_w_mm: firstCell.rectMm.w,
-    title_h_mm: CHOICE_GRID_TITLE_H_MM,
-    header_h_mm: CHOICE_GRID_HEADER_H_MM,
-    cell_h_mm: firstCell.rectMm.h,
-    row_gap_mm: roundMm2(rowGapNorm * 297),
-    rectMm: boxRectMm,
-    normRect: toAnchorNormRect(boxRectMm),
-    x: bx,
-    y: by,
-    w: bw,
-    h: bh,
-    bbox: { x: bx, y: by, w: bw, h: bh },
-    bbox_mm: boxRectMm,
-    cell_w: firstCell.w,
-    cell_h: firstCell.h,
-    col_gap: 0,
-    row_gap: roundCoord4(rowGapNorm),
-    question_nos: cells.map(c => c.no),
-    cells
-  };
 }
 
 // Measures, inside the existing pagination iframe, the objects the grading pack needs:
@@ -2919,7 +2570,7 @@ function measureChoiceAnswerBoxInPage(doc, refPage, pageNo, choiceEntries) {
 //      union frame per page covering the whole question (number + stem + figures + answer lines).
 //   3. page 1 student-bar ID boxes -> [{ page, mm, normRect }] left to right.
 // All three use the A4 logical page top-left as origin in millimetres (normRect = mm ÷ 210/297,
-// the same frame as questions[].blanks[].mm from BIO-009, NOT the 4-corner toAnchorNormRect frame).
+// the same frame as questions[].blanks[].mm from BIO-009 and choice_marks_with_mm).
 function measureStudentAnchorsInPages(doc, refPage, refBody, leadHtml, pages, contIdHtml = '') {
   const out = new Map();
   const questionBoxes = new Map();
@@ -3100,7 +2751,6 @@ async function paginateStudentPaper(edition, items, opts = {}) {
   const schoolHeader = String(opts.schoolHeader || '').trim();
   const safetyRatio = opts.safetyRatio ?? 0.99;
   const units = opts.units || await prepareStudentFlowUnits(edition, items);
-  const choiceEntries = collectChoiceBoxEntries(edition, items);
   if (typeof document === 'undefined' || !document.body) {
     return {
       pageCount: null,
@@ -3109,7 +2759,6 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       fontEmbedded: BIOFOLIO_FONT_EMBEDDED,
       pages: [{ pageNo: 1, units }],
       questionPages: null,
-      answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
       blankAnchors: new Map(),
       questionBoxes: new Map(),
       studentIdBoxes: [],
@@ -3174,7 +2823,6 @@ async function paginateStudentPaper(edition, items, opts = {}) {
         fontEmbedded: fontState.embedded,
         pages: [{ pageNo: 1, units }],
         questionPages: null,
-        answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
         blankAnchors: new Map(),
         questionBoxes: new Map(),
         studentIdBoxes: [],
@@ -3275,19 +2923,11 @@ async function paginateStudentPaper(edition, items, opts = {}) {
     pages.push(current);
 
     const questionPages = new Map();
-    let answerBox = null;
     for (const p of pages) {
-      let hasAnsBox = false;
       for (const u of p.units) {
         if (u.kind === 'question' && !questionPages.has(u.qIndex)) {
           questionPages.set(u.qIndex, p.pageNo);
         }
-        if (u.kind === 'answer_box') hasAnsBox = true;
-      }
-      if (hasAnsBox && choiceEntries.length) {
-        const prefixHtml = p.pageNo === 1 ? leadHtml : (p.pageNo > 1 && p.pageNo % 4 === 1 ? contIdHtml : '');
-        refBody.innerHTML = prefixHtml + p.units.map(u => u.html).join('');
-        answerBox = measureChoiceAnswerBoxInPage(doc, refPage, p.pageNo, choiceEntries);
       }
     }
 
@@ -3299,7 +2939,6 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       fontEmbedded: fontState.embedded,
       pages,
       questionPages,
-      answerBox,
       blankAnchors: anchors.blankAnchors,
       questionBoxes: anchors.questionBoxes,
       studentIdBoxes: anchors.studentIdBoxes,
@@ -3317,7 +2956,6 @@ async function paginateStudentPaper(edition, items, opts = {}) {
       fontEmbedded: fontState.embedded,
       pages: [{ pageNo: 1, units }],
       questionPages: null,
-      answerBox: buildFallbackAnswerBoxMeta(choiceEntries, 1),
       blankAnchors: new Map(),
       questionBoxes: new Map(),
       studentIdBoxes: [],
@@ -3434,13 +3072,12 @@ function buildCalibrationPrintHtml() {
 </body></html>`;
 }
 
-// ---------- Vector PDF Stamper (pdf-lib drawRectangle) + BFGRID0 Anchor Extractor ----------
+// ---------- Vector PDF Stamper (pdf-lib drawRectangle) + PDF Seal Inspector ----------
 
 async function inspectPdfForSealing(pdfBytes, totalQuestions = 0) {
   if (typeof loadPdfRuntime !== 'function') throw Error('PDF 解析组件尚未就绪，请刷新后重试。');
   const { pdf, options } = await loadPdfRuntime();
   const doc = await pdf.getDocument({ ...options, data: new Uint8Array(pdfBytes.slice(0)) }).promise;
-  let probe = null;
   const hasCenterPageNo = [];
   const hasTopStudentHdr = [];
   const questionPages = new Map();
@@ -3465,18 +3102,6 @@ async function inspectPdfForSealing(pdfBytes, totalQuestions = 0) {
         if (yTopMm <= 14.5) {
           topBandText += str;
         }
-        if (!probe && str.includes(GRID_ANCHOR_TOKEN)) {
-          // BFGRID0 sits at left of 5.0mm Title Row (0.35mm cell left margin)
-          const gridOriginXMm = Math.max(0, xMm - 0.35);
-          const gridOriginYMm = Math.max(0, yTopMm - GRID_ANCHOR_BASELINE_FROM_TOP_MM);
-          probe = {
-            pageNo: n,
-            gridOriginXMm,
-            gridOriginYMm,
-            originXMm: gridOriginXMm,
-            writeRow0TopMm: gridOriginYMm + CHOICE_GRID_TITLE_H_MM + CHOICE_GRID_HEADER_H_MM
-          };
-        }
         if (yBottomMm >= 3.0 && yBottomMm <= 21.0 && xMm >= 78.0 && xMm <= 132.0 && str.trim()) {
           pageHasCenterFtr = true;
         }
@@ -3495,7 +3120,6 @@ async function inspectPdfForSealing(pdfBytes, totalQuestions = 0) {
     }
     return {
       pageCount: total,
-      probe,
       hasCenterPageNo,
       hasTopStudentHdr,
       questionPages: questionPages.size ? questionPages : null
@@ -3503,33 +3127,6 @@ async function inspectPdfForSealing(pdfBytes, totalQuestions = 0) {
   } finally {
     await doc.destroy();
   }
-}
-
-async function extractAnswerGridProbeFromPdfDoc(pdfDoc) {
-  for (let n = 1; n <= pdfDoc.numPages; n++) {
-    const page = await pdfDoc.getPage(n);
-    const vp = page.getViewport({ scale: 1 });
-    const tc = await page.getTextContent();
-    for (const it of tc.items || []) {
-      const str = typeof it.str === 'string' ? it.str : '';
-      if (str.includes(GRID_ANCHOR_TOKEN) && Array.isArray(it.transform)) {
-        const tx = Number(it.transform[4]) || 0;
-        const ty = Number(it.transform[5]) || 0;
-        const xMm = (tx / vp.width) * 210.0;
-        const yTopMm = ((vp.height - ty) / vp.height) * 297.0;
-        const gridOriginXMm = Math.max(0, xMm - 0.35);
-        const gridOriginYMm = Math.max(0, yTopMm - GRID_ANCHOR_BASELINE_FROM_TOP_MM);
-        return {
-          pageNo: n,
-          gridOriginXMm,
-          gridOriginYMm,
-          originXMm: gridOriginXMm,
-          writeRow0TopMm: gridOriginYMm + CHOICE_GRID_TITLE_H_MM + CHOICE_GRID_HEADER_H_MM
-        };
-      }
-    }
-  }
-  return null;
 }
 
 // Renders the page 5/9/13… top info header as a 300 DPI PNG for PDF sealing (browser + CLI paths).
@@ -3754,19 +3351,12 @@ async function stampPdfVectorWithPdfLib(pdfBytes, opts = {}) {
   return pdfDoc.save();
 }
 
-// Full sealing pipeline: inspects PDF for BFGRID0 (blocking if missing when objective items exist!),
-// stamps vector 15mm QR + 4mm corner anchors via pdf-lib, and rebuilds schemaVersion 2.1 JSON.
+// Full sealing pipeline: inspects PDF page structure, stamps vector 15mm QR + 4mm corner anchors
+// via pdf-lib, and rebuilds schemaVersion 2.1 JSON (choice answers use choice_marks_with_mm).
 async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null, opts = {}) {
   const paperId = String(opts.paperId || (edition ? await computePaperId(edition) : '')).trim();
   if (!paperId) throw Error('缺少试卷 ID，无法盖章封版。');
-  const choiceEntries = (edition && Array.isArray(items)) ? collectChoiceBoxEntries(edition, items) : [];
   const inspected = await inspectPdfForSealing(pdfBytes, Array.isArray(items) ? items.length : 0);
-
-  if ((choiceEntries.length > 0 || opts.requireGridAnchor) && !inspected.probe) {
-    const err = new Error('未在文档中检测到客观题答题框定位锚点（BFGRID0）。可能客观题答题框标题行被误删或表格结构被破坏；为防止整批答卷切图错位，已阻断盖章与批改包生成。请恢复客观题答题框或重新导出学生版 Word 后再试。');
-    err.code = 'BFGRID0_MISSING';
-    throw err;
-  }
 
   const stampedPdfBytes = await stampPdfVectorWithPdfLib(pdfBytes, {
     paperId,
@@ -3777,20 +3367,11 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
 
   let pack = null;
   if (edition && Array.isArray(items)) {
-    const answerBox = (choiceEntries.length && inspected.probe)
-      ? buildAnswerBoxFromGridOriginMm(
-          choiceEntries,
-          inspected.probe.pageNo,
-          inspected.probe.gridOriginXMm,
-          inspected.probe.gridOriginYMm
-        )
-      : null;
     pack = buildGradingPack(edition, items, {
       paperId,
       studentIdDigits: opts.studentIdDigits,
       pageCount: inspected.pageCount,
       questionPages: inspected.questionPages,
-      answerBox,
       blankAnchors: opts.blankAnchors,
       questionBoxes: opts.questionBoxes,
       studentIdBoxes: opts.studentIdBoxes,
@@ -3802,9 +3383,7 @@ async function sealPdfAndBuildGradingPack(pdfBytes, edition = null, items = null
   return {
     stampedPdfBytes,
     pack,
-    pageCount: inspected.pageCount,
-    probeFound: Boolean(inspected.probe),
-    probe: inspected.probe
+    pageCount: inspected.pageCount
   };
 }
 
@@ -3812,7 +3391,7 @@ async function stampExternalPdfAndRebuildPack(pdfBytes, edition = null, items = 
   return sealPdfAndBuildGradingPack(pdfBytes, edition, items, opts);
 }
 
-// ---------- Grading Word (.docx): Single-Section Continuous + 180mm 10-Col Grid ----------
+// ---------- Grading Word (.docx): Single-Section Continuous (choice answers use bracket marks) ----------
 
 function makeStudentIdBoxWordBlocks(digitsRaw) {
   const digits = normalizeStudentIdDigits(digitsRaw);
@@ -3918,164 +3497,6 @@ function makeStudentIdBoxWordBlocks(digitsRaw) {
   ];
 }
 
-function makeChoiceAnswerBoxWordBlocks(entries) {
-  if (!entries || !entries.length) return [];
-  const D = docx;
-  const geom = computeChoiceBoxGridGeometry(entries.length);
-  const tip = buildChoiceBoxInstruction(entries);
-  // 10 columns x 18.0mm = 180.0mm = 10206 dxa exact ([1021*6, 1020*4])
-  const colWidths = [1021, 1021, 1021, 1021, 1021, 1021, 1020, 1020, 1020, 1020];
-  const totalW = 10206;
-  const titleHDxa = 283;  // 5.00 mm EXACT
-  const labelHDxa = 283;  // 5.00 mm EXACT
-  const writeHDxa = 567;  // 10.00 mm EXACT
-
-  const noBorder = { style: D.BorderStyle.NONE, size: 0, color: 'auto' };
-  const border075 = { style: D.BorderStyle.SINGLE, size: 6, color: '000000' }; // 0.75pt solid #000000
-  const border100 = { style: D.BorderStyle.SINGLE, size: 8, color: '000000' }; // 1.00pt solid #000000
-  const zeroMargins = { top: 0, bottom: 0, left: 0, right: 0 };
-
-  const tableRows = [
-    new D.TableRow({
-      cantSplit: true,
-      height: { value: titleHDxa, rule: D.HeightRule.EXACT },
-      children: [
-        new D.TableCell({
-          columnSpan: geom.cols,
-          width: { size: totalW, type: D.WidthType.DXA },
-          borders: { top: border075, bottom: border075, left: border075, right: border075 },
-          margins: { top: 0, bottom: 0, left: 20, right: 40 },
-          shading: { fill: 'FAFAFA' },
-          verticalAlign: D.VerticalAlign.CENTER,
-          children: [new D.Paragraph({
-            alignment: D.AlignmentType.LEFT,
-            keepNext: true,
-            keepLines: true,
-            snapToGrid: false,
-            spacing: { before: 0, after: 0, line: 220 },
-            children: [
-              new D.TextRun({ text: GRID_ANCHOR_TOKEN, size: 4, color: 'EFEFEF', font: 'Consolas' }),
-              new D.TextRun({ text: ' ' + tip, bold: true, size: 17, color: '111111', font: WORD_BODY_FONT })
-            ]
-          })]
-        })
-      ]
-    })
-  ];
-
-  for (let r = 0; r < geom.rows; r++) {
-    const isLastRowGroup = r === geom.rows - 1;
-    const numCells = [];
-    const writeCells = [];
-    for (let c = 0; c < geom.cols; c++) {
-      const idx = r * geom.cols + c;
-      const cellW = colWidths[c];
-      const entry = idx < entries.length ? entries[idx] : null;
-      const keepWriteNext = !isLastRowGroup;
-
-      if (entry) {
-        numCells.push(new D.TableCell({
-          width: { size: cellW, type: D.WidthType.DXA },
-          borders: { top: r === 0 ? border075 : border100, bottom: border100, left: border075, right: border075 },
-          margins: zeroMargins,
-          shading: { fill: 'F2F2F2' },
-          verticalAlign: D.VerticalAlign.CENTER,
-          children: [new D.Paragraph({
-            alignment: D.AlignmentType.CENTER,
-            keepNext: true,
-            keepLines: true,
-            snapToGrid: false,
-            spacing: { before: 0, after: 0, line: 200 },
-            children: [new D.TextRun({
-              text: String(entry.no),
-              bold: true,
-              size: 18,
-              color: '111111',
-              font: 'Times New Roman'
-            })]
-          })]
-        }));
-
-        writeCells.push(new D.TableCell({
-          width: { size: cellW, type: D.WidthType.DXA },
-          borders: { top: border100, bottom: border100, left: border100, right: border100 },
-          margins: zeroMargins,
-          verticalAlign: D.VerticalAlign.CENTER,
-          children: [new D.Paragraph({
-            alignment: D.AlignmentType.CENTER,
-            ...(keepWriteNext ? { keepNext: true } : {}),
-            keepLines: true,
-            snapToGrid: false,
-            spacing: { before: 0, after: 0, line: 200 },
-            children: []
-          })]
-        }));
-      } else {
-        const isAfterLast = idx === entries.length;
-        numCells.push(new D.TableCell({
-          width: { size: cellW, type: D.WidthType.DXA },
-          borders: {
-            top: r === 0 ? border075 : border100,
-            bottom: noBorder,
-            left: isAfterLast ? border075 : noBorder,
-            right: noBorder
-          },
-          margins: zeroMargins,
-          verticalAlign: D.VerticalAlign.CENTER,
-          children: [new D.Paragraph({
-            keepNext: true,
-            keepLines: true,
-            snapToGrid: false,
-            spacing: { before: 0, after: 0, line: 200 },
-            children: []
-          })]
-        }));
-
-        writeCells.push(new D.TableCell({
-          width: { size: cellW, type: D.WidthType.DXA },
-          borders: {
-            top: noBorder,
-            bottom: noBorder,
-            left: isAfterLast ? border100 : noBorder,
-            right: noBorder
-          },
-          margins: zeroMargins,
-          verticalAlign: D.VerticalAlign.CENTER,
-          children: [new D.Paragraph({
-            ...(keepWriteNext ? { keepNext: true } : {}),
-            keepLines: true,
-            snapToGrid: false,
-            spacing: { before: 0, after: 0, line: 200 },
-            children: []
-          })]
-        }));
-      }
-    }
-    tableRows.push(new D.TableRow({
-      cantSplit: true,
-      height: { value: labelHDxa, rule: D.HeightRule.EXACT },
-      children: numCells
-    }));
-    tableRows.push(new D.TableRow({
-      cantSplit: true,
-      height: { value: writeHDxa, rule: D.HeightRule.EXACT },
-      children: writeCells
-    }));
-  }
-
-  return [
-    new D.Paragraph({ snapToGrid: false, keepNext: true, spacing: { before: 0, after: 40, line: 80, lineRule: D.LineRuleType.EXACT }, children: [] }),
-    new D.Table({
-      layout: D.TableLayoutType.FIXED,
-      width: { size: totalW, type: D.WidthType.DXA },
-      columnWidths: colWidths,
-      borders: { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder, insideHorizontal: noBorder, insideVertical: noBorder },
-      rows: tableRows
-    }),
-    new D.Paragraph({ snapToGrid: false, spacing: { before: 0, after: 60, line: 120, lineRule: D.LineRuleType.EXACT }, children: [] })
-  ];
-}
-
 async function makeGradingBaseTemplate(schoolHeader = '', studentMode = true) {
   await loadTool('docx');
   const D = docx, C = D.AlignmentType.CENTER;
@@ -4158,7 +3579,7 @@ async function makeGradingSampleTemplate(schoolHeader = '') {
       children: [
         line('{{试卷名称}}', { align: C, bold: true, size: 30, after: 60 }),
         line('{{学号方框}}', { align: C, after: 60 }),
-        line('注意事项：学号请逐位填写在上方方框内；选择题答案请工整填写在选择题末尾的答题栏内（扫描请用 300 DPI）。', { size: 18, after: 100 }),
+        line('注意事项：学号请逐位填写在上方方框内；选择题答案请把题目所选选项的方括号涂满（扫描请用 300 DPI）。', { size: 18, after: 100 }),
         line('{{试题}}', { after: 0 })
       ]
     }]
