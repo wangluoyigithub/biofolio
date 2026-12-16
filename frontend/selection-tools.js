@@ -640,7 +640,7 @@ const selectionTools = {
         if(Object.keys(next).length)edition.imgTiers=next;
         else delete edition.imgTiers;
         if(!this.persist(()=>{if(prev)edition.imgTiers=prev;else delete edition.imgTiers}))return;
-        const label=tier==='choice'?'小（95×48mm）':tier==='subjective'?'标（140×65mm）':'大（165×85mm）';
+        const label=tier==='choice'?'小（115×62mm）':tier==='subjective'?'标（165×90mm）':'大（180×115mm）';
         this.notify('已将该题导出配图尺寸设为「'+label+'」');
         return;
       }

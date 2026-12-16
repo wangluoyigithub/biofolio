@@ -1,6 +1,6 @@
 // Grading pack JSON v2.1 export, deterministic paper_id, 3-tier image bounding box
-// (choice 95x48mm / subjective 140x65mm / subjective-lg 165x85mm + 1.25x@150DPI cap +
-// tall-stack h/w>1.35 -> 105x85mm), 15mm vector footer QR (pdf-lib drawRectangle,
+// (choice 115x62mm / subjective 165x90mm / subjective-lg 180x115mm + 1.25x@150DPI cap +
+// tall-stack h/w>1.35 -> 130x105mm), 15mm vector footer QR (pdf-lib drawRectangle,
 // for 260x368 正度 8K @ 300 DPI), single-section grading Word (.docx), and one-click
 // .docx/.pdf sealing.
 // BIO-012: choice answers are marked directly on option square brackets (mark_style=bracket_letter_v1,
@@ -48,13 +48,17 @@ const OMR_ID_ROW_HEIGHT_MM = 5.8;     // >= 5.5mm row height
 const OMR_ID_BOX_MM = 5.5;            // handwritten digit box at start of each ID row
 
 const GRADING_IMG_TIER_LIMITS = {
-  choice: { maxW: 95, maxH: 48 },
-  subjective: { maxW: 140, maxH: 65 },
-  'subjective-lg': { maxW: 165, maxH: 85 }
+  choice: { maxW: 115, maxH: 62 },
+  subjective: { maxW: 165, maxH: 90 },
+  'subjective-lg': { maxW: 180, maxH: 115 }
 };
 const GRADING_TALL_ASPECT_THRESHOLD = 1.35; // natH / natW > 1.35 vertical-stack diagram exemption
-const GRADING_TALL_IMG_MAX_W_MM = 105;
-const GRADING_TALL_IMG_MAX_H_MM = 85;
+const GRADING_TALL_IMG_MAX_W_MM = 130;
+const GRADING_TALL_IMG_MAX_H_MM = 105;
+// BIO-015: 600 DPI textbook figures were printed at 1.08x physical size (~50-75mm wide)
+// and students could not read them; raise the physical-DPI baseline factor to 1.28x
+// (max that keeps 5E=4 pages / 374E=7 pages) while the tier limits above cap them.
+const GRADING_EMBEDDED_DPI_SCALE = 1.28;
 const GRADING_OBJ_IMG_MAX_W_MM = GRADING_IMG_TIER_LIMITS.choice.maxW;
 const GRADING_OBJ_IMG_MAX_H_MM = GRADING_IMG_TIER_LIMITS.choice.maxH;
 const GRADING_SUBJ_IMG_MAX_W_MM = GRADING_IMG_TIER_LIMITS.subjective.maxW;
@@ -364,11 +368,12 @@ function parseImagePhysicalDpi(bytes) {
 }
 
 // Unified 3-tier image bounding-box pure function shared by PDF and Word (.docx) pipelines:
-// - choice: 95 x 48 mm
-// - subjective: 140 x 65 mm
-// - subjective-lg: 165 x 85 mm
+// - choice: 115 x 62 mm
+// - subjective: 165 x 90 mm
+// - subjective-lg: 180 x 115 mm
 // - Small images capped at max 1.25x upscale assuming 150 DPI natural size (prevents stretching low-res clips)
-// - Tall vertical-stack diagrams (natH / natW > 1.35) auto-relax maxH to 85mm and maxW to 105mm (unless manually set to 'choice')
+// - Embedded-DPI figures use GRADING_EMBEDDED_DPI_SCALE (1.28x physical, BIO-015)
+// - Tall vertical-stack diagrams (natH / natW > 1.35) auto-relax maxH to 105mm and maxW to 130mm (unless manually set to 'choice')
 function computeImageBoxMm(natPxW, natPxH, tier = 'choice', opts = {}) {
   const wPx = Math.max(1, Number(natPxW) || 320);
   const hPx = Math.max(1, Number(natPxH) || 240);
@@ -387,10 +392,10 @@ function computeImageBoxMm(natPxW, natPxH, tier = 'choice', opts = {}) {
   // while capping untagged/low-res images at max 1.25x upscale @ 150 DPI so small screenshots are never stretched blurry.
   const useEmbeddedDpi = Boolean(!opts.manual && opts.hasPhysicalDpi && (opts.dpiX || 0) >= 140);
   const baseW = useEmbeddedDpi
-    ? (wPx / opts.dpiX) * 25.4 * 1.08
+    ? (wPx / opts.dpiX) * 25.4 * GRADING_EMBEDDED_DPI_SCALE
     : (wPx / 150) * 25.4 * 1.25;
   const baseH = useEmbeddedDpi
-    ? (hPx / (opts.dpiY || opts.dpiX)) * 25.4 * 1.08
+    ? (hPx / (opts.dpiY || opts.dpiX)) * 25.4 * GRADING_EMBEDDED_DPI_SCALE
     : (hPx / 150) * 25.4 * 1.25;
 
   const scale = Math.min(maxW / baseW, maxH / baseH, 1);
@@ -2064,7 +2069,7 @@ body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .doc p.fig-center-block { display: block !important; text-align: center; margin: 2.5pt 0; }
 .doc p.fig-center-block::after { display: none !important; }
 .doc p.fig-center-block img { display: inline-block; margin: 0 auto; }
-.doc img { display: block; max-width: 165mm; max-height: 85mm; height: auto; margin: 2pt 0; object-fit: contain; }
+.doc img { display: block; max-width: 180mm; max-height: 115mm; height: auto; margin: 2pt 0; object-fit: contain; }
 .doc table { border-collapse: collapse; margin: 2.5pt 0; max-width: 100%; }
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) td,
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) th { border: 0.6pt solid #444; padding: 1.8pt 5pt; font-size: 9.5pt; }
@@ -2290,8 +2295,8 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
     const nextImgs = (imgs.length === 1 && idx + 1 < list.length) ? standaloneImgs(list[idx + 1]) : null;
     if (imgs.length === 2 || (imgs.length === 1 && nextImgs && nextImgs.length === 1)) {
       const pair = imgs.length === 2 ? imgs : [imgs[0], nextImgs[0]];
-      const pairMaxW = Math.round(bodyWMm * 0.45); // 81mm
-      const pairMaxH = tier === 'subjective-lg' ? 78 : (tier === 'choice' ? 48 : 64);
+      const pairMaxW = Math.round(bodyWMm * 0.48); // 86mm
+      const pairMaxH = tier === 'subjective-lg' ? 90 : (tier === 'choice' ? 58 : 78);
       const tbl = document.createElement('table');
       tbl.className = 'fig-pair-table';
       tbl.setAttribute('data-fig-pair', '2');
@@ -2323,7 +2328,7 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
       const canWrapRight = !manualExpanded &&
         aspectHW <= GRADING_TALL_ASPECT_THRESHOLD &&
         aspectWH <= 2.25 &&
-        (isChoice ? curW <= 95 : curW <= 84);
+        (isChoice ? curW <= 104 : curW <= 104);
 
       if (canWrapRight) {
         const afterParas = [];
@@ -2337,10 +2342,10 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
         const candidates = afterParas.length ? afterParas : beforeOptParas;
         if (candidates.length > 0) {
           const clone = im.cloneNode(true);
-          const wrapMaxW = isChoice ? 78 : 80; // ~43% of 180mm
-          const wrapMaxH = isChoice ? 48 : 62;
+          const wrapMaxW = isChoice ? 96 : 104; // BIO-015: larger right-column figure
+          const wrapMaxH = isChoice ? 58 : 78;
           const box = reboxImg(clone, wrapMaxW, wrapMaxH);
-          const rightMm = Math.min(83, Math.max(28, Math.ceil(box.widthMm + 2.5)));
+          const rightMm = Math.min(107, Math.max(28, Math.ceil(box.widthMm + 2.5)));
           const leftMm = bodyWMm - rightMm;
 
           let wrapped = [];
