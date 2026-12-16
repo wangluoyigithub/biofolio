@@ -87,6 +87,13 @@ func sampleGradingPackJSON(paperID string, extraNote string) string {
 	return `{"schemaVersion":"2.1","examId":"` + paperID + `","pageCount":4,"paper":{"paper_id":"` + paperID + `","title":"高一生物周测","page_count":4,"student_id_digits":4},"objectiveAnswerGrid":{"anchorToken":"BFGRID0","page":1,"columnsPerRow":10},"questions":[{"no":1,"type":"single","score":2,"answer":"A"},{"no":2,"type":"blank","score":2,"blanks":[{"index":1,"score":2,"accepted":["叶绿体","叶绿体基质"],"rule_text":"` + extraNote + `"}]}]}`
 }
 
+func sampleModernGradingPackJSON(paperID string) string {
+	// BIO-014 current pack shape: no answer_box / objectiveAnswerGrid / BFGRID0; choice answers are
+	// graded solely via mark_style=bracket_letter_v1 + choice_marks_with_mm, while questions[] keeps
+	// no/type/score/answer complete.
+	return `{"schemaVersion":"2.1","examId":"` + paperID + `","pageCount":4,"paper":{"paper_id":"` + paperID + `","title":"高一生物周测","page_count":4,"student_id_digits":4},"mark_style":"bracket_letter_v1","id_marks_with_mm":[{"digit_index":1,"digit":0,"page":1,"x":74.76,"y":34.55,"w":4.6,"h":4.2}],"choice_marks_with_mm":[{"question_no":1,"option":"A","page":1,"x":15.26,"y":87.08,"w":4.6,"h":4.2}],"questions":[{"no":1,"type":"single","score":2,"page":1,"answer":"A","answer_source":"choice_marks_with_mm"},{"no":2,"type":"blank","score":2,"page":1,"blanks":[{"index":1,"score":2,"accepted":["叶绿体"]}]}]}`
+}
+
 func TestGradingChannelDisabledWithoutToken(t *testing.T) {
 	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", "   ")
 
@@ -323,6 +330,22 @@ func TestGradingPackSyncAndMachinePull(t *testing.T) {
 	packAdmin := sampleGradingPackJSON("5E189D8EE1", "管理员修订")
 	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","pack":`+packAdmin+`}`); rec.Code != http.StatusOK {
 		t.Fatalf("admin overwrite should succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Current (BIO-014) pack without answer_box/objectiveAnswerGrid/BFGRID0 syncs and pulls verbatim.
+	modern := sampleModernGradingPackJSON("5E189D8EE1")
+	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","pack":`+modern+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("modern pack sync should succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+	recModern := machineGet("5E189D8EE1")
+	if recModern.Code != http.StatusOK || recModern.Body.String() != modern {
+		t.Fatalf("modern pack pull mismatch: %d %s", recModern.Code, recModern.Body.String())
+	}
+	if strings.Contains(recModern.Body.String(), "answer_box") || strings.Contains(recModern.Body.String(), "objectiveAnswerGrid") || strings.Contains(recModern.Body.String(), "BFGRID0") {
+		t.Fatalf("modern pack must not carry legacy answer grid fields: %s", recModern.Body.String())
+	}
+	if !strings.Contains(recModern.Body.String(), `"mark_style":"bracket_letter_v1"`) || !strings.Contains(recModern.Body.String(), `"choice_marks_with_mm"`) {
+		t.Fatalf("modern pack missing bracket-mark contract fields: %s", recModern.Body.String())
 	}
 }
 

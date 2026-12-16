@@ -973,7 +973,7 @@ const selectionTools = {
       const on=old.includes(f.id);
       this.gradingFormats=on?old.filter(x=>x!==f.id):[...old,f.id];
       if(!this.persist(()=>{this.gradingFormats=old}))return;
-      this.formatMessage=on?'已取消「'+label+'」的批改版标记。':'已将「'+label+'」设为批改版模板（导出学生版时自动加学号框、选择题答题框与页脚二维码，请用 300 DPI 扫描）。';
+      this.formatMessage=on?'已取消「'+label+'」的批改版标记。':'已将「'+label+'」设为批改版模板（导出学生版时自动加学号框、选择题方括号涂卡与页脚二维码，请用 300 DPI 扫描）。';
     },
     async uploadFormat(event){
       const file=event.target.files[0];event.target.value='';
@@ -1159,7 +1159,7 @@ const selectionTools = {
       this.sealBlockError='';
       const stepMsg=isDocx
         ? '正在通过服务端无头 LibreOffice 将 Word 转为矢量 PDF 并执行 15mm 矢量码封版…'
-        : '正在执行 PDF 15mm 矢量码盖章并基于 BFGRID0 重算批改包坐标…';
+        : '正在执行 PDF 15mm 矢量码盖章并同步生成最新批改包…';
       this.sealNotice=stepMsg;
       this.wordNotice={id:edition.id,text:stepMsg};
       try{
@@ -1194,13 +1194,8 @@ const selectionTools = {
         this.sealNotice='';
         const sealWarn=practicePageWarning(edition,result.pageCount,{grading:true});
         this.wordNotice=sealWarn?{id:edition.id,text:sealWarn,warn:true}:{};
-        this.notify(sealWarn||('已完成一键封版：已下载矢量盖章 PDF 与最新批改包 JSON（共 '+result.pageCount+' 页，BFGRID0 坐标已同步；请用 300 DPI 扫描）'));
+        this.notify(sealWarn||('已完成一键封版：已下载矢量盖章 PDF 与最新批改包 JSON（共 '+result.pageCount+' 页；请用 300 DPI 扫描）'));
       }catch(error){
-        if(error?.code==='BFGRID0_MISSING'){
-          this.wordNotice={id:edition.id,text:'已阻断封版：客观题答题框定位锚点（BFGRID0）缺失'};
-          this.showSealBlockModal(error.message);
-          return;
-        }
         const msg='封版盖章失败：'+(error?.message||error);
         this.sealNotice=msg;
         this.wordNotice={id:edition.id,text:msg};
@@ -1225,7 +1220,6 @@ const selectionTools = {
           studentIdDigits:this.studentIdDigits,
           pageCount:layout.pageCount,
           questionPages:layout.questionPages,
-          answerBox:layout.answerBox,
           blankAnchors:layout.blankAnchors,
           questionBoxes:layout.questionBoxes,
           studentIdBoxes:layout.studentIdBoxes,
@@ -1267,7 +1261,6 @@ const selectionTools = {
           studentIdDigits:this.studentIdDigits,
           pageCount:layout.pageCount,
           questionPages:layout.questionPages,
-          answerBox:layout.answerBox,
           blankAnchors:layout.blankAnchors,
           questionBoxes:layout.questionBoxes,
           studentIdBoxes:layout.studentIdBoxes,

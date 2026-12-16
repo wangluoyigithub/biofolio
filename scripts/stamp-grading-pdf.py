@@ -6,8 +6,10 @@ Stamps on every page (preserving 100% vector text & graphics on macOS via PDFKit
   - Footer page number ("第 X 页 / 共 Y 页") at bottom-center
   - Footer single-line code ("BF:<paper_id>:<page_no>") + 15mm x 15mm ISO 18004 vector QR (EC Level Q) at x=180mm, bottom=5mm
     (15mm logical -> ~13.1mm physical after 87.5% shrink onto 260x368mm 正度 8K, meeting Fuji 13mm @ 300 DPI spec)
-  - Optional --update-pack <json> extracts single BFGRID0 anchor from the 5mm Title Row to recompute 180mm 10-col
-    (18mm x 10mm) objectiveAnswerGrid & answer_box coordinates; blocks with non-zero exit if BFGRID0 is missing!
+  - Optional --update-pack <json> refreshes pageCount/totalPages. New-format packs (no answer_box /
+    objectiveAnswerGrid) need no anchor. Legacy packs that still carry answer_box cells can only be
+    re-located when the PDF still has the legacy BFGRID0 grid anchor; otherwise the updater fails
+    cleanly without modifying the pack (or deleting anything except the partial output PDF).
 
 Usage:
   python3 scripts/stamp-grading-pdf.py input.pdf output.pdf --paper-id 7A07C84604 [--update-pack pack.json]
@@ -538,7 +540,9 @@ def _update_pack_with_probe(pack_path: Path, page_count: int, probe_page: int | 
     has_cells = isinstance(ab, dict) and bool(ab.get("cells"))
     if has_cells and probe_page is None:
         raise RuntimeError(
-            "【阻断封版】未在 PDF 中检测到客观题答题框定位锚点（BFGRID0），答题框可能已被误删或破坏，已拒绝更新批改包！"
+            "【阻断封版】批改包仍含旧版 answer_box 答题框坐标，但 PDF 中未检测到旧版 BFGRID0 定位锚点，"
+            "无法重算答题框坐标，已拒绝更新批改包（原 JSON 未改动）。请重新导出无答题框的新批改包，"
+            "或使用仍带 BFGRID0 的旧版 PDF 更新旧包。"
         )
 
     if "paper" in pack and isinstance(pack["paper"], dict):
@@ -547,6 +551,7 @@ def _update_pack_with_probe(pack_path: Path, page_count: int, probe_page: int | 
     pack["totalPages"] = page_count
     if not has_cells or probe_page is None:
         pack_path.write_text(json.dumps(pack, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Updated page count in {pack_path} -> {page_count} pages (no answer_box legacy grid to relocate)")
         return
 
     cols = int(ab.get("cols") or 10)
@@ -613,7 +618,7 @@ def _update_pack_with_probe(pack_path: Path, page_count: int, probe_page: int | 
         og["normRect"] = box_norm
         og["cells"] = ab["cells"]
     pack_path.write_text(json.dumps(pack, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Updated answer_box in {pack_path} -> page {probe_page}, gridOriginMm=({gx_mm:.2f}mm, {gy_mm:.2f}mm)")
+    print(f"Updated legacy answer_box in {pack_path} -> page {probe_page}, gridOriginMm=({gx_mm:.2f}mm, {gy_mm:.2f}mm)")
 
 
 def stamp_pdf(
@@ -668,12 +673,15 @@ def stamp_pdf(
                 if len(parts) >= 2 and parts[1].isdigit():
                     stamped_pages = int(parts[1])
         if update_pack and update_pack.is_file():
-            if probe_hit:
-                _update_pack_with_probe(update_pack, stamped_pages, probe_hit[0], probe_hit[1], probe_hit[2])
-            else:
-                # Will raise RuntimeError if objective cells exist in pack!
+            try:
+                if probe_hit:
+                    _update_pack_with_probe(update_pack, stamped_pages, probe_hit[0], probe_hit[1], probe_hit[2])
+                else:
+                    _update_pack_with_probe(update_pack, stamped_pages, None, 0.0, 0.0)
+            except Exception:
+                # Do not leave a half-usable stamped PDF when legacy pack relocation fails.
                 output_pdf.unlink(missing_ok=True)
-                _update_pack_with_probe(update_pack, stamped_pages, None, 0.0, 0.0)
+                raise
         return stamped_pages
 
 
@@ -683,7 +691,7 @@ def main() -> int:
     ap.add_argument("output_pdf", type=Path, help="Output stamped A4 PDF")
     ap.add_argument("--paper-id", required=True, help="10-char paper_id (matches grading pack JSON)")
     ap.add_argument("--qr-mm", type=float, default=15.0, help="Footer QR size in mm (default: 15.0 -> 13.1mm on 260x368 8K)")
-    ap.add_argument("--update-pack", type=Path, default=None, help="Optional grading pack JSON to update via BFGRID0 anchor")
+    ap.add_argument("--update-pack", type=Path, default=None, help="Optional grading pack JSON to refresh page count (legacy answer_box packs also relocate via BFGRID0 if present)")
     ap.add_argument("--student-id-digits", type=int, default=4, help="学号方框个数 for the page 5/9/13… top info header (default: 4)")
     args = ap.parse_args()
     if not 1 <= args.student_id_digits <= 16:

@@ -2006,7 +2006,6 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
         studentIdDigits: digits,
         pageCount: layout.pageCount,
         questionPages: layout.questionPages,
-        answerBox: layout.answerBox,
         blankAnchors: layout.blankAnchors,
         questionBoxes: layout.questionBoxes,
         studentIdBoxes: layout.studentIdBoxes,
