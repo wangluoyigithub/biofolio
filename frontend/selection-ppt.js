@@ -1796,7 +1796,7 @@ async function inlineHtmlPictures(html, imgOpts = null) {
     if (!src) continue;
     if (typeof resolvePrintImageAsset === 'function') {
       try {
-        const asset = await resolvePrintImageAsset(src, imgOpts || { maxWidthMm: GRADING_IMG_MAX_WIDTH_MM, maxHeightMm: GRADING_IMG_MAX_HEIGHT_MM });
+        const asset = await resolvePrintImageAsset(src, imgOpts || { maxWidthMm: Math.min(GRADING_IMG_MAX_WIDTH_MM, 174), maxHeightMm: GRADING_IMG_MAX_HEIGHT_MM });
         img.setAttribute('src', asset.url);
         img.setAttribute('style', `width:${asset.widthMm.toFixed(2)}mm;height:${asset.heightMm.toFixed(2)}mm`);
         continue;
@@ -1891,7 +1891,7 @@ h3 { font-size: 11pt; margin: 10pt 0 6pt; break-after: avoid; }
 .doc p { margin: 0 0 4pt; white-space: pre-wrap; }
 .doc p:first-child { display: inline; }
 .doc p:first-child::after { content: ""; display: block; }
-.doc img { display: block; max-width: 165mm; max-height: 85mm; height: auto; margin: 4pt 0; object-fit: contain; }
+.doc img { display: block; max-width: 174mm; max-height: 115mm; height: auto; margin: 4pt 0; object-fit: contain; }
 .doc table, .ans-grid { border-collapse: collapse; margin: 6pt 0; max-width: 100%; }
 .doc td, .doc th, .ans-grid td, .ans-grid th { border: .6pt solid #444; padding: 3pt 7pt; font-size: 9.5pt; }
 .ans-grid th { background: #f2f4f2; text-align: center; }
