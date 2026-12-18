@@ -67,6 +67,14 @@ function rememberLibraryState(state){
   const parts=splitLibraryState(state);
   lastSaved.shared=parts.sharedText;lastSaved.personal=parts.personalText;
 }
+// fetch(..., {keepalive}) limits bodies to 64 KiB of UTF-8 bytes, not JS
+// string length; leave headroom for request headers and concurrent keepalives.
+function utf8Length(text){
+  if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(text).length;
+  if(typeof Blob!=='undefined')return new Blob([text]).size;
+  return text.length*3;
+}
+const keepaliveOk=text=>utf8Length(text)<56000;
 let pendingStateJob=null,stateSaveBusy=false,stateErrorHandler=null;
 async function drainStateSave(){
   if(stateSaveBusy)return;
@@ -78,14 +86,14 @@ async function drainStateSave(){
         // Shared first: it is the save that can meet another teacher's newer version.
         if(job.sharedText!==lastSaved.shared){
           const body=JSON.stringify({version:libraryServer.version,state:job.shared});
-          const r=await fetch('library/state',{method:'POST',headers:{'Content-Type':'application/json','X-Biology-Library':'1'},body,keepalive:body.length<60000});
+          const r=await fetch('library/state',{method:'POST',headers:{'Content-Type':'application/json','X-Biology-Library':'1'},body,keepalive:keepaliveOk(body)});
           if(!r.ok)throw Error((await r.text()).trim()||'无法连接题库服务。');
           libraryServer.version=await r.json();
           lastSaved.shared=job.sharedText;
           broadcastLibrarySync({type:'shared',version:libraryServer.version,shared:job.shared});
         }
         if(job.personalText!==lastSaved.personal){
-          const r=await fetch('library/personal',{method:'POST',headers:{'Content-Type':'application/json','X-Biology-Library':'1'},body:job.personalText,keepalive:job.personalText.length<60000});
+          const r=await fetch('library/personal',{method:'POST',headers:{'Content-Type':'application/json','X-Biology-Library':'1'},body:job.personalText,keepalive:keepaliveOk(job.personalText)});
           if(!r.ok)throw Error((await r.text()).trim()||'个人数据未能保存。');
           lastSaved.personal=job.personalText;
           broadcastLibrarySync({type:'personal',accountId:libraryServer.accountId||'',personal:job.personal});
