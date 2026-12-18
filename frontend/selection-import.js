@@ -67,7 +67,7 @@ async function pdfLines(bytes){
     for(const line of lines){
         const text=line.text;
         if(line.edge && (pageNumber.test(text) || (pages.length>1 && seen.get(shape(text))>1)))continue;
-        const starts=/^(?:例\s*\d+|\d+\s*[.．、]|[A-H]\s*[.．、]|【|答案|解析|[一二三四五六七八九十]+[、．.]|[（(]\d+[）)]|(?:判断|选择|单选|多选|非选择|填空|实验)题)/.test(text);
+        const starts=/^(?:例\s*\d+|\d+\s*[.．、]|[A-H]\s*[.．、]|【|(?:详解|分析|点睛|知识点)(?=[\s　：:]|$)|答案|解析|[一二三四五六七八九十]+[、．.]|[（(]\d+[）)]|(?:判断|选择|单选|多选|非选择|填空|实验)题)/.test(text);
         if(prev && prev.full && !starts)prev.text+=text;
         else{prev={text};paragraphs.push(prev)}
         prev.full=Math.max(...line.parts.map(q=>q.end))>=right-line.h*2;
@@ -185,7 +185,7 @@ async function parsePaper(buffer, allowUnnumbered=false, lines=null) {
     const heading=/^[一二三四五六七八九十]+(?:[、．.]|[\s　])+[^\n]+$/.test(line);
     const divider=/^【(?:基础对点|综合提升|能力提升|课时精练|知识梳理|思维导图|学习目标)】|^[（(]时间[：:]|^课时学习目标|^第[一二三四五六七八九十\d]+[章节]/.test(line);
     // A whole-line 【…】 title, e.g. 【当堂检测】 or 【拓展·综合训练】, starts a new part.
-    const bracket=line.length<=16 && /^【[^】]+】$/.test(line) && !/^【(?:答案|解析)】$/.test(line);
+    const bracket=line.length<=16 && /^【[^】]+】$/.test(line) && !/^【(?:答案|解析|知识点|分析|详解|点睛)】$/.test(line);
     const typeLine=line.length<=60 && /^(?:[一二三四五六七八九十]+[、．.]\s*)?(?:判断题|判断正误|单项选择题|多项选择题|选择题|单选题|多选题|非选择题|解答题|填空题|实验题)(?:[：:（(]|$)/.test(line);
     if(heading||divider||bracket||typeLine){
       if(bracket)type='待定题型';
@@ -197,7 +197,10 @@ async function parsePaper(buffer, allowUnnumbered=false, lines=null) {
     }
     if(skipping && line.length<=40 && /测评|对点|提升|精练|训练|检测|选择题|练习/.test(line)){skipping=false;exercise=true;current=null;pendingImages='';continue}
     if(skipping)continue;
-    const number=startNumber(line);
+    let number=startNumber(line);
+    // Numbered sub-points inside an answer or analysis (e.g. "2、实验设计的原则…"
+    // under 【分析】) must not start a new question or cut off the current one.
+    if(number && field!=='content' && current && typeof current.n==='number' && number.length!==3 && Number(number[1])<=current.n)number=null;
     let carried='';
     if(number){
       carried=settleFloating(current,line);
@@ -216,8 +219,14 @@ async function parsePaper(buffer, allowUnnumbered=false, lines=null) {
     if(!line && /<img\b/.test(html) && field!=='content'){pendingImages+=html;continue}
     if(!line && !/<img\b/.test(html))continue;
     current[field]+=pendingImages;pendingImages='';
-    const marker=/^(?:【(答案|解析)】|(答案|解析)(?=[\s　：:]|$))[\s　：:]*/.exec(line);
-    if(marker){field=(marker[1]||marker[2])==='答案'?'answer':'analysis';html=html.replace(marker[0].trimEnd(),'')}
+    const marker=/^(?:【(答案|解析|知识点|分析|详解|点睛)】|(答案|解析|知识点|分析|详解|点睛)(?=[\s　：:]|$))[\s　：:]*/.exec(line);
+    if(marker){
+      const label=marker[1]||marker[2];
+      field=label==='答案'?'answer':'analysis';
+      // Keep 知识点/分析/详解/点睛 labels inside the analysis column so sub-sections
+      // stay distinguishable; only the plain 答案/解析 headers are stripped.
+      if(label==='答案'||label==='解析')html=html.replace(marker[0].trimEnd(),'');
+    }
     current[field]+=html;
     if(carried){current.content+=carried;current.movedIn=true;carried=''}
     if(field==='content'){current.plain+=line+'\n';if(/(?:^|[\s　])D\s*[.．、]/.test(line))current.optionsDone=true}
@@ -234,7 +243,7 @@ async function parsePaper(buffer, allowUnnumbered=false, lines=null) {
       if(key){
         const target=found.get(row.n);
         if(!hasSolution(target.answer))target.answer='<p>'+key[1]+'</p>';
-        if(!hasSolution(target.analysis))target.analysis=row.content.replace(/^<p>[^<]*<\/p>/,'');
+        if(!hasSolution(target.analysis))target.analysis=hasSolution(row.analysis)?row.analysis:row.content.replace(/^<p>[^<]*<\/p>/,'');
       }
       continue;
     }
