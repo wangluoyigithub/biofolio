@@ -1791,6 +1791,7 @@ async function inlineHtmlPictures(html, imgOpts = null) {
   if (!html || !html.includes('<img')) return safeHtml(html || '');
   const tpl = document.createElement('template');
   tpl.innerHTML = safeHtml(html);
+  const fluid = Boolean(imgOpts?.fluid);
   for (const img of tpl.content.querySelectorAll('img')) {
     const src = img.getAttribute('src');
     if (!src) continue;
@@ -1798,11 +1799,91 @@ async function inlineHtmlPictures(html, imgOpts = null) {
       try {
         const asset = await resolvePrintImageAsset(src, imgOpts || { maxWidthMm: Math.min(GRADING_IMG_MAX_WIDTH_MM, 174), maxHeightMm: GRADING_IMG_MAX_HEIGHT_MM });
         img.setAttribute('src', asset.url);
-        img.setAttribute('style', `width:${asset.widthMm.toFixed(2)}mm;height:${asset.heightMm.toFixed(2)}mm`);
+        if (fluid) {
+          img.removeAttribute('style');
+          img.removeAttribute('width');
+          img.removeAttribute('height');
+        } else {
+          img.setAttribute('style', `width:${asset.widthMm.toFixed(2)}mm;height:${asset.heightMm.toFixed(2)}mm`);
+        }
         continue;
       } catch {}
     }
     if (libraryPicture(src)) img.setAttribute('src', await inlinePicture(src));
+    if (fluid) {
+      img.removeAttribute('style');
+      img.removeAttribute('width');
+      img.removeAttribute('height');
+    }
+  }
+  return tpl.innerHTML;
+}
+
+// BIO-019: non-grading default print layout uses native browser flow pagination instead of
+// fixed print-sheets. Keep consecutive figure-only paragraphs on one horizontal row, mark
+// inline formula images, and place four short A-D options in a compact 2-column grid.
+function prepareEditionPrintFaceHtml(html, groupOptions = false) {
+  if (!html || typeof document === 'undefined') return html;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const root = tpl.content;
+  for (const img of Array.from(root.querySelectorAll('img'))) {
+    const p = typeof img.closest === 'function' ? img.closest('p') : null;
+    if (p && (p.textContent || '').trim()) img.classList.add('inline-img');
+  }
+  const imageOnlyNode = node => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (node.tagName === 'IMG') return true;
+    if (node.tagName !== 'P' && node.tagName !== 'DIV') return false;
+    if (!node.querySelector('img')) return false;
+    if ((node.textContent || '').trim()) return false;
+    return !node.querySelector('table, svg');
+  };
+  const nodes = Array.from(root.childNodes);
+  let run = [];
+  const flushRun = () => {
+    if (run.length >= 2) {
+      const wrap = document.createElement('div');
+      wrap.className = 'img-row';
+      const count = run.reduce((n, node) => n + (node.tagName === 'IMG' ? 1 : node.querySelectorAll('img').length), 0);
+      wrap.setAttribute('data-count', String(count));
+      root.insertBefore(wrap, run[0]);
+      for (const node of run) {
+        if (node.tagName === 'IMG') {
+          wrap.appendChild(node);
+        } else {
+          for (const img of Array.from(node.querySelectorAll('img'))) wrap.appendChild(img);
+          node.remove();
+        }
+      }
+    }
+    run = [];
+  };
+  for (const node of nodes) {
+    if (imageOnlyNode(node)) run.push(node);
+    else flushRun();
+  }
+  flushRun();
+  if (groupOptions) {
+    const ps = Array.from(root.querySelectorAll('p'));
+    for (let i = ps.length - 4; i >= 0; i--) {
+      const group = ps.slice(i, i + 4);
+      const parent = group[0].parentNode;
+      if (!parent || group.some(p => p.parentNode !== parent)) continue;
+      const labels = group.map(p => (((p.textContent || '').trim().match(/^([A-D])[．.、]/) || [])[1] || ''));
+      if (labels.join('') !== 'ABCD') continue;
+      if (group.some(p => p.querySelector('img, table, svg'))) continue;
+      const siblings = Array.from(parent.children);
+      const start = siblings.indexOf(group[0]);
+      if (start < 0 || siblings[start + 1] !== group[1] || siblings[start + 2] !== group[2] || siblings[start + 3] !== group[3]) continue;
+      const maxLen = Math.max(...group.map(p => (p.textContent || '').trim().length));
+      if (maxLen > 25) continue;
+      const grid = document.createElement('div');
+      grid.className = 'opt-grid';
+      parent.insertBefore(grid, group[0]);
+      for (const p of group) grid.appendChild(p);
+      break;
+    }
   }
   return tpl.innerHTML;
 }
@@ -1844,7 +1925,7 @@ async function buildEditionPrintHtml(edition, items, mode) {
       parts.push(`<h3>${choice.length ? '二、' : ''}非选择题</h3>`);
       for (const { n, item } of rest) {
         const rule = grading?.items[item.q.id];
-        const ans = await inlineHtmlPictures(item.answer);
+        const ans = prepareEditionPrintFaceHtml(await inlineHtmlPictures(item.answer, { fluid: true, maxWidthMm: 184, maxHeightMm: 56 }), false);
         parts.push(`<article class="q-item"><div class="q-title"><strong>${n}．</strong>${rule?.kind === 3 ? `（${rule.points}分）` : ''}</div><div class="doc">${ans}</div>`);
         if (rule) {
           parts.push(`<p class="rule-line"><strong>【评分细则】</strong>${escapeDoc(markScheme(grading, item.q.id))}${rule.note ? '<br>' + escapeDoc(rule.note).replaceAll('\n', '<br>') : ''}</p>`);
@@ -1860,12 +1941,14 @@ async function buildEditionPrintHtml(edition, items, mode) {
       const rawFace = basketSection(item.q) < 3
         ? blankPrintedAnswer(scoredFace(item.q, grading), shortAnswer(item.answer))
         : scoredFace(item.q, grading);
-      const face = await inlineHtmlPictures(rawFace);
+      const kind = basketSection(item.q);
+      const face = prepareEditionPrintFaceHtml(await inlineHtmlPictures(rawFace, { fluid: true, maxWidthMm: 184, maxHeightMm: 56 }), kind < 3);
       const prefix = `${i + 1}．` + (rule?.kind === 3 ? `（${rule.points}分）` : '');
-      parts.push(`<article class="q-item"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${face}</div></div>`);
+      const shortChoice = kind < 3 && !/<img\b/i.test(face) && face.replace(/<[^>]*>/g, '').replace(/\s+/g, '').length <= 520;
+      parts.push(`<article class="${shortChoice ? 'q-item q-keep' : 'q-item q-flow'}"><div class="q-body"><span class="q-no">${escapeDoc(prefix)}</span><div class="doc">${face}</div></div>`);
       if (teacher) {
-        const ans = await inlineHtmlPictures(item.answer);
-        const ana = await inlineHtmlPictures(item.analysis);
+        const ans = prepareEditionPrintFaceHtml(await inlineHtmlPictures(item.answer, { fluid: true, maxWidthMm: 184, maxHeightMm: 56 }), false);
+        const ana = prepareEditionPrintFaceHtml(await inlineHtmlPictures(item.analysis, { fluid: true, maxWidthMm: 184, maxHeightMm: 56 }), false);
         parts.push(`<div class="sol-box"><div class="sol-row"><strong>【答案】</strong><div class="doc">${ans}</div></div><div class="sol-row"><strong>【解析】</strong><div class="doc">${ana}</div></div>`);
         if (rule) parts.push(`<p class="rule-line"><strong>【评分细则】</strong>${escapeDoc(markScheme(grading, item.q.id))}${rule.note ? '<br>' + escapeDoc(rule.note).replaceAll('\n', '<br>') : ''}</p>`);
         if (item.source) parts.push(`<p class="src-line">【来源】${escapeDoc(item.source)}</p>`);
@@ -1878,109 +1961,43 @@ async function buildEditionPrintHtml(edition, items, mode) {
   const baseStyle = `
 ${BIOFOLIO_FONT_FACE_CSS}
 * { box-sizing: border-box; }
-body { margin: 0; color: #111; background: #fff; font: 10.5pt/1.65 ${BIOFOLIO_SERIF_FONT_STACK}; }
-.paper-head { text-align: center; margin-bottom: 14pt; padding-bottom: 8pt; border-bottom: 1pt solid #bbb; }
-.paper-head h1 { margin: 0 0 4pt; font-size: 16pt; font-weight: 700; }
-.paper-meta, .student-line { margin: 3pt 0; font-size: 9.5pt; color: #333; }
-.section-head { margin: 14pt 0 8pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; break-after: avoid; }
-h2 { font-size: 13pt; margin: 12pt 0 8pt; }
-h3 { font-size: 11pt; margin: 10pt 0 6pt; break-after: avoid; }
-.q-item { margin: 0 0 11pt; break-inside: avoid; }
+body { margin: 0; color: #111; background: #fff; font: 10pt/1.4 ${BIOFOLIO_SERIF_FONT_STACK}; }
+.paper-head { text-align: center; margin-bottom: 8pt; padding-bottom: 5pt; border-bottom: 1pt solid #bbb; }
+.paper-head h1 { margin: 0 0 3pt; font-size: 15pt; font-weight: 700; }
+.paper-meta, .student-line { margin: 2pt 0; font-size: 9pt; color: #333; }
+.section-head { margin: 8pt 0 4pt; font-size: 11pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; break-after: avoid; }
+h2 { font-size: 12pt; margin: 8pt 0 4pt; break-after: avoid; }
+h3 { font-size: 10.5pt; margin: 6pt 0 3pt; break-after: avoid; }
+.q-item { margin: 0 0 6pt; break-inside: auto; }
+.q-item.q-keep { break-inside: avoid; page-break-inside: avoid; }
 .q-body { display: block; }
 .q-no { font-weight: 600; float: left; margin-right: 4pt; }
-.doc p { margin: 0 0 4pt; white-space: pre-wrap; }
-.doc p:first-child { display: inline; }
-.doc p:first-child::after { content: ""; display: block; }
-.doc img { display: block; max-width: 174mm; max-height: 115mm; height: auto; margin: 4pt 0; object-fit: contain; }
-.doc table, .ans-grid { border-collapse: collapse; margin: 6pt 0; max-width: 100%; }
-.doc td, .doc th, .ans-grid td, .ans-grid th { border: .6pt solid #444; padding: 3pt 7pt; font-size: 9.5pt; }
+.doc p { margin: 0 0 2pt; white-space: pre-wrap; orphans: 2; widows: 2; }
+.doc > p:first-child { display: inline; }
+.doc > p:first-child::after { content: ""; display: block; }
+.doc td p, .doc th p { margin: 0; }
+.doc img { display: block; width: auto; height: auto; max-width: 100%; max-height: 53mm; margin: 3pt auto; object-fit: contain; break-inside: avoid; }
+.doc img.inline-img { display: inline; max-height: 10mm; max-width: 80%; vertical-align: middle; margin: 0 1pt; }
+.doc .img-row { display: flex; flex-wrap: wrap; gap: 4mm; align-items: flex-start; justify-content: center; margin: 3pt 0; break-inside: avoid; }
+.doc .img-row img { margin: 0; max-height: 50mm; }
+.doc .img-row[data-count="2"] img { max-width: calc(50% - 2mm); }
+.doc .img-row[data-count="3"] img { max-width: calc((100% - 8mm) / 3); }
+.doc .img-row[data-count="4"] img { max-width: calc((100% - 12mm) / 4); }
+.doc .opt-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 6mm; align-items: start; margin: 0 0 2pt; break-inside: avoid; }
+.doc .opt-grid p { margin: 0; }
+.doc table, .ans-grid { border-collapse: collapse; margin: 4pt 0; max-width: 100%; break-inside: avoid; }
+.doc td, .doc th, .ans-grid td, .ans-grid th { border: .6pt solid #444; padding: 2pt 6pt; font-size: 9.5pt; }
 .ans-grid th { background: #f2f4f2; text-align: center; }
 .ans-grid td { text-align: center; min-width: 24pt; }
-.sol-box { margin: 6pt 0 2pt 14pt; padding: 6pt 9pt; border-left: 2pt solid #2f6b4f; background: #f9faf8; font-size: 9.5pt; }
-.sol-row { margin: 3pt 0; }
-.rule-line, .src-line { margin: 4pt 0; font-size: 9pt; color: #333; }`;
-
-  // 8K folded booklet (4 logical pages/sheet): paginate student non-grading printouts and show compact student header only on pages 1, 5, 9, 13...
-  if (mode === 'student' && typeof document !== 'undefined' && document.body) {
-    const sheetCss = `
-@page { size: A4; margin: 0; }
-${baseStyle}
-.print-sheet { width: 210mm; height: 297mm; padding: 16mm 18mm; position: relative; overflow: hidden; page-break-after: always; break-after: page; background: #fff; display: flex; flex-direction: column; }
-.print-sheet:last-child { page-break-after: auto; break-after: auto; }
-.print-sheet-body { flex: 1; min-height: 0; overflow: hidden; }
-.sheet-student-hdr { position: absolute; top: 6mm; left: 18mm; right: 18mm; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1mm; border-bottom: 0.5pt solid #999; text-align: center; white-space: nowrap; }
-.sheet-student-hdr .hdr-fill { display: inline-block; width: 24mm; border-bottom: 0.6pt solid #333; margin-right: 6mm; transform: translateY(-0.5mm); }
-.sheet-student-hdr .hdr-fill:last-child { margin-right: 0; }`;
-    const measureHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>${sheetCss}
-#m-pool { position: absolute; left: 0; top: 0; width: 174mm; visibility: hidden; }</style></head><body>
-<div class="print-sheet" id="ref-sheet"><div class="print-sheet-body" id="ref-body"></div></div>
-<div id="m-pool">${parts.join('')}</div></body></html>`;
-    const frame = document.createElement('iframe');
-    frame.setAttribute('aria-hidden', 'true');
-    frame.style.cssText = 'position:fixed;left:-99999px;top:0;width:220mm;height:310mm;border:0;visibility:hidden;pointer-events:none';
-    document.body.appendChild(frame);
-    try {
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Error('打印分页超时')), 15000);
-        frame.onload = async () => {
-          clearTimeout(timer);
-          try {
-            const imgs = Array.from(frame.contentDocument?.images || []);
-            await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(r => { img.onload = r; img.onerror = r; })));
-            resolve();
-          } catch (e) { reject(e); }
-        };
-        frame.srcdoc = measureHtml;
-      });
-      const fdoc = frame.contentDocument;
-      const refBody = fdoc.getElementById('ref-body');
-      const pool = fdoc.getElementById('m-pool');
-      const refH = refBody?.clientHeight || 0;
-      if (refH >= 200 && pool) {
-        const usable = Math.floor(refH * 0.99);
-        const blocks = Array.from(pool.children);
-        const pages = [];
-        let cur = [];
-        refBody.innerHTML = '';
-        const overflows = () => {
-          const last = refBody.lastElementChild;
-          if (!last) return false;
-          return (last.getBoundingClientRect().bottom - refBody.getBoundingClientRect().top) > usable || refBody.scrollHeight > refH + 1;
-        };
-        for (let i = 0; i < blocks.length; i++) {
-          const el = blocks[i];
-          const clone = el.cloneNode(true);
-          refBody.appendChild(clone);
-          if (overflows() && cur.length > 0) {
-            refBody.removeChild(clone);
-            pages.push(cur);
-            cur = [];
-            refBody.innerHTML = '';
-            refBody.appendChild(el.cloneNode(true));
-          }
-          cur.push(el.outerHTML);
-        }
-        if (cur.length) pages.push(cur);
-        const hdrHtml = `<div class="sheet-student-hdr">班级：<span class="hdr-fill"></span>姓名：<span class="hdr-fill"></span>学号：<span class="hdr-fill"></span></div>`;
-        const sheetsHtml = pages.map((pBlocks, idx) => {
-          const pageNo = idx + 1;
-          return `<div class="print-sheet" data-page="${pageNo}">${(pageNo > 1 && pageNo % 4 === 1) ? hdrHtml : ''}<div class="print-sheet-body">${pBlocks.join('')}</div></div>`;
-        }).join('');
-        return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
-<title>${escapeDoc(edition.name || '生物试卷')}</title>
-<style>${sheetCss}</style>${'</' + 'head>'}<body>${sheetsHtml}</body></html>`;
-      }
-    } catch {} finally {
-      frame.remove();
-    }
-  }
+.sol-box { margin: 5pt 0 2pt 14pt; padding: 5pt 8pt; border-left: 2pt solid #2f6b4f; background: #f9faf8; font-size: 9.5pt; }
+.sol-row { margin: 2pt 0; }
+.rule-line, .src-line { margin: 3pt 0; font-size: 9pt; color: #333; }`;
 
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition.name || '生物试卷')}</title>
 <style>
-@page { size: A4; margin: 16mm 18mm; }
+@page { size: A4; margin: 12mm 13mm; }
 ${baseStyle}
 </style>${'</' + 'head>'}<body>${parts.join('')}</body></html>`;
 }
