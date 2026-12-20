@@ -1888,16 +1888,14 @@ function prepareEditionPrintFaceHtml(html, groupOptions = false) {
   return tpl.innerHTML;
 }
 
-async function buildEditionPrintHtml(edition, items, mode) {
+async function buildEditionPrintHtml(edition, items, mode, headerOpts = null) {
   const teacher = mode === 'teacher';
   const grading = edition.grading;
+  const header = normalizeDefaultPaperHeader(headerOpts || {});
   const parts = [];
-  parts.push(`<header class="paper-head"><h1>${escapeDoc(edition.name || '生物试卷')}</h1>`);
-  const meta = [edition.purpose, grading ? `满分 ${grading.total} 分` : '', `${items.length} 道题`].filter(Boolean).join('　·　');
-  if (meta) parts.push(`<p class="paper-meta">${escapeDoc(meta)}</p>`);
-  if (mode === 'student') {
-    parts.push(`<p class="student-line">班级：______________　姓名：______________　学号：______________</p>`);
-  }
+  parts.push(`<header class="paper-head"><h1>${escapeDoc(stripGradingEditionSuffix(edition.name || '生物试卷'))}</h1>`);
+  if (header.subtitle) parts.push(`<p class="paper-subtitle">${escapeDoc(header.subtitle)}</p>`);
+  parts.push(`<p class="paper-exam-meta">${escapeDoc(defaultPaperExamMetaText(editionPrintTotalScore(edition, items), header.minutes))}</p>`);
   parts.push('</header>');
 
   if (mode === 'answers') {
@@ -1962,9 +1960,10 @@ async function buildEditionPrintHtml(edition, items, mode) {
 ${BIOFOLIO_FONT_FACE_CSS}
 * { box-sizing: border-box; }
 body { margin: 0; color: #111; background: #fff; font: 10pt/1.4 ${BIOFOLIO_SERIF_FONT_STACK}; }
-.paper-head { text-align: center; margin-bottom: 8pt; padding-bottom: 5pt; border-bottom: 1pt solid #bbb; }
-.paper-head h1 { margin: 0 0 3pt; font-size: 15pt; font-weight: 700; }
-.paper-meta, .student-line { margin: 2pt 0; font-size: 9pt; color: #333; }
+.paper-head { text-align: center; margin: 0 0 10pt; }
+.paper-head h1 { margin: 0 0 4pt; font-size: 16pt; font-weight: 700; line-height: 1.25; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
+.paper-subtitle { margin: 0 0 3pt; font-size: 11.5pt; font-weight: 600; line-height: 1.35; color: #111; }
+.paper-exam-meta { margin: 0; font-size: 10pt; line-height: 1.4; color: #222; }
 .section-head { margin: 8pt 0 4pt; font-size: 11pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; break-after: avoid; }
 h2 { font-size: 12pt; margin: 8pt 0 4pt; break-after: avoid; }
 h3 { font-size: 10.5pt; margin: 6pt 0 3pt; break-after: avoid; }
@@ -1997,12 +1996,27 @@ h3 { font-size: 10.5pt; margin: 6pt 0 3pt; break-after: avoid; }
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${escapeDoc(edition.name || '生物试卷')}</title>
 <style>
-@page { size: A4; margin: 12mm 13mm; }
+@page {
+  size: A4;
+  margin: 14mm 14mm 16mm 14mm;
+  @top-left { content: ""; }
+  @top-center { content: ""; }
+  @top-right { content: ""; }
+  @bottom-left { content: ""; }
+  @bottom-right { content: ""; }
+  @bottom-center {
+    content: "第 " counter(page) " 页 / 共 " counter(pages) " 页";
+    font-family: ${BIOFOLIO_SERIF_FONT_STACK};
+    font-size: 9.5pt;
+    color: #333;
+    vertical-align: middle;
+  }
+}
 ${baseStyle}
 </style>${'</' + 'head>'}<body>${parts.join('')}</body></html>`;
 }
 
-async function printEditionPdf(edition, items, mode, gradingOpts = null) {
+async function printEditionPdf(edition, items, mode, gradingOpts = null, headerOpts = null) {
   let html;
   let pageCount = null;
   if (mode === 'student' && gradingOpts?.enabled) {
@@ -2035,7 +2049,7 @@ async function printEditionPdf(edition, items, mode, gradingOpts = null) {
       }
     }
   } else {
-    html = await buildEditionPrintHtml(edition, items, mode);
+    html = await buildEditionPrintHtml(edition, items, mode, headerOpts);
     pageCount = countPrintSheets(html);
   }
   const frame = document.createElement('iframe');
@@ -2077,6 +2091,8 @@ const pptAndPresenter = {
       pptIncludeTeachingNotes: true,
       pptBusy: false,
       pptNotice: '',
+      defaultPaperSubtitle: readDefaultPaperSubtitle(),
+      defaultPaperMinutes: readDefaultPaperMinutes(),
       presentId: '',
       presentIndex: 0,
       presentOnlyWrong: false,
@@ -2124,6 +2140,21 @@ const pptAndPresenter = {
     if (this._onPresentKey) window.removeEventListener('keydown', this._onPresentKey);
   },
   methods: {
+    defaultPaperHeaderOpts() {
+      return normalizeDefaultPaperHeader({ subtitle: this.defaultPaperSubtitle, minutes: this.defaultPaperMinutes });
+    },
+    persistDefaultPaperHeader() {
+      try {
+        localStorage.setItem(DEFAULT_PAPER_SUBTITLE_KEY, String(this.defaultPaperSubtitle ?? ''));
+        const minutes = Number(this.defaultPaperMinutes);
+        if (Number.isFinite(minutes) && minutes > 0) localStorage.setItem(DEFAULT_PAPER_MINUTES_KEY, String(Math.round(minutes)));
+      } catch {}
+    },
+    saveDefaultPaperHeader() {
+      const header = this.defaultPaperHeaderOpts();
+      this.defaultPaperMinutes = header.minutes;
+      this.persistDefaultPaperHeader();
+    },
     editionStatOf(edition, n, qId) {
       const row = (edition?.stats || []).find(s => s.n === n);
       if (!row) return null;
@@ -2252,7 +2283,7 @@ const pptAndPresenter = {
             schoolHeader
           };
         }
-        const printed = await printEditionPdf(edition, items, mode, gradingOpts);
+        const printed = await printEditionPdf(edition, items, mode, gradingOpts, this.defaultPaperHeaderOpts());
         const pageWarn = mode === 'student'
           ? practicePageWarning(edition, printed?.pageCount, { grading: printed?.grading })
           : '';
