@@ -179,6 +179,7 @@ func TestGradingChannelBearerAuthAndWhitelistIsolation(t *testing.T) {
 		{http.MethodPost, "/biology/members"},
 		{http.MethodPost, "/biology/member"},
 		{http.MethodGet, "/biology/library/grading-stats?paperId=5E189D8EE1"},
+		{http.MethodGet, "/biology/library/grading-pack/status?paper_id=5E189D8EE1"},
 		{http.MethodPost, "/biology/library/grading-pack"},
 		{http.MethodGet, "/biology/api/v1/other"},
 		{http.MethodPost, "/biology/api/v1/grading-packs/5E189D8EE1"},
@@ -317,24 +318,36 @@ func TestGradingPackSyncAndMachinePull(t *testing.T) {
 		t.Fatalf("cross-teacher paper_id hijack should be 403, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 8. Teacher A updates their own pack idempotently -> 200 and updated JSON returned.
+	// 8. Teacher A changes substantive pack content without confirmation -> 409 protected.
 	packV2 := sampleGradingPackJSON("5E189D8EE1", "更新细则：叶绿体或叶绿体基质均得2分")
-	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+packV2+`}`); rec.Code != http.StatusOK {
-		t.Fatalf("idempotent update failed: %d %s", rec.Code, rec.Body.String())
+	recConflict := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+packV2+`}`)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("substantive overwrite without confirm should be 409, got %d %s", recConflict.Code, recConflict.Body.String())
+	}
+	var conflictResp map[string]any
+	if err := json.Unmarshal(recConflict.Body.Bytes(), &conflictResp); err != nil {
+		t.Fatal(err)
+	}
+	if conflictResp["code"] != "pack_exists" || conflictResp["updatedAt"] == "" || conflictResp["error"] != "该试卷编号已有批改包或阅卷成绩，直接覆盖会影响已印出旧卷的阅卷口径" {
+		t.Fatalf("unexpected 409 payload: %v", conflictResp)
+	}
+	// Explicit confirmation allows the overwrite and updated JSON is returned.
+	if rec := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","confirmOverwrite":true,"pack":`+packV2+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("confirmed update failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := machineGet("5E189D8EE1"); rec.Code != 200 || rec.Body.String() != packV2 {
 		t.Fatalf("updated pack not returned verbatim: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 9. Admin owning ed-admin can overwrite even an existing paper_id (admin privilege).
+	// 9. Admin owning ed-admin can overwrite even an existing paper_id with explicit confirmation.
 	packAdmin := sampleGradingPackJSON("5E189D8EE1", "管理员修订")
-	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","pack":`+packAdmin+`}`); rec.Code != http.StatusOK {
-		t.Fatalf("admin overwrite should succeed, got %d %s", rec.Code, rec.Body.String())
+	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","confirmOverwrite":true,"pack":`+packAdmin+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("admin confirmed overwrite should succeed, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 10. Current (BIO-014) pack without answer_box/objectiveAnswerGrid/BFGRID0 syncs and pulls verbatim.
 	modern := sampleModernGradingPackJSON("5E189D8EE1")
-	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","pack":`+modern+`}`); rec.Code != http.StatusOK {
+	if rec := webPost(adminCookie, "grading-pack", `{"editionId":"ed-admin","confirmOverwrite":true,"pack":`+modern+`}`); rec.Code != http.StatusOK {
 		t.Fatalf("modern pack sync should succeed, got %d %s", rec.Code, rec.Body.String())
 	}
 	recModern := machineGet("5E189D8EE1")
@@ -707,5 +720,188 @@ func TestGradingStatsWebPermissionsAndBackupRestore(t *testing.T) {
 	l3.serve(recLegacy, reqLegacy)
 	if recLegacy.Code != 204 {
 		t.Fatalf("legacy backup restore failed: %d %s", recLegacy.Code, recLegacy.Body.String())
+	}
+}
+
+func TestGradingPackStatusEndpoint(t *testing.T) {
+	const token = "bio-status-token-abc"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	_, h, _ := setupGradingChannelTestApp(t, true)
+	cookieA := loginTestCookie(t, h, "teacherA", "teacherA-pass-1")
+	cookieB := loginTestCookie(t, h, "teacherB", "teacherB-pass-1")
+
+	webPost := func(c *http.Cookie, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/biology/library/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Biology-Library", "1")
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	webGet := func(c *http.Cookie, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/biology/library/"+path, nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	pushStats := func(body string) {
+		req := httptest.NewRequest(http.MethodPost, "/biology/api/v1/grading-stats/5E189D8EE1", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pushStats failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if rec := webPost(cookieA, "personal", `{"bag":[],"editions":[{"id":"ed-a","name":"A卷","ids":["q1"]}]}`); rec.Code != 204 {
+		t.Fatal(rec.Code)
+	}
+
+	// Invalid paper_id -> 400.
+	if rec := webGet(cookieA, "grading-pack/status?paper_id=bad"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid paper_id status should be 400, got %d", rec.Code)
+	}
+
+	// No pack yet -> exists=false, empty updatedAt, batchCount=0.
+	recNone := webGet(cookieA, "grading-pack/status?paper_id=5E189D8EE1")
+	if recNone.Code != http.StatusOK {
+		t.Fatalf("status no pack failed: %d %s", recNone.Code, recNone.Body.String())
+	}
+	var st struct {
+		Exists     bool   `json:"exists"`
+		UpdatedAt  string `json:"updatedAt"`
+		BatchCount int    `json:"batchCount"`
+	}
+	if err := json.Unmarshal(recNone.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Exists || st.UpdatedAt != "" || st.BatchCount != 0 {
+		t.Fatalf("unexpected no-pack status: %+v", st)
+	}
+
+	// Sync pack -> exists=true with updatedAt.
+	recSync := webPost(cookieA, "grading-pack", `{"editionId":"ed-a","pack":`+sampleGradingPackJSON("5E189D8EE1", "r1")+`}`)
+	if recSync.Code != http.StatusOK {
+		t.Fatalf("sync pack failed: %d %s", recSync.Code, recSync.Body.String())
+	}
+	recPack := webGet(cookieA, "grading-pack/status?paper_id=5E189D8EE1")
+	if recPack.Code != http.StatusOK {
+		t.Fatalf("status with pack failed: %d %s", recPack.Code, recPack.Body.String())
+	}
+	if err := json.Unmarshal(recPack.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Exists || st.UpdatedAt == "" || st.BatchCount != 0 {
+		t.Fatalf("unexpected pack status: %+v", st)
+	}
+	// Another teacher cannot inspect it.
+	if rec := webGet(cookieB, "grading-pack/status?paper_id=5E189D8EE1"); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-teacher status should be 403, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Push one batch -> batchCount=1.
+	pushStats(`{"batch_id":"B-20261220-01","class_name":"高三1班","stats":[{"n":1,"total":40,"missed":8,"max":2,"mean":1.6,"lossRate":0.2}]}`)
+	recStats := webGet(cookieA, "grading-pack/status?paper_id=5E189D8EE1")
+	if recStats.Code != http.StatusOK {
+		t.Fatalf("status with stats failed: %d %s", recStats.Code, recStats.Body.String())
+	}
+	if err := json.Unmarshal(recStats.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Exists || st.BatchCount != 1 || st.UpdatedAt == "" {
+		t.Fatalf("unexpected stats status: %+v", st)
+	}
+	// No student PII fields in status response.
+	if strings.Contains(recStats.Body.String(), "学生") || strings.Contains(recStats.Body.String(), "stude") || strings.Contains(recStats.Body.String(), "高三1班") {
+		t.Fatalf("status leaked non-metadata: %s", recStats.Body.String())
+	}
+}
+
+func TestGradingPackOverwriteProtection(t *testing.T) {
+	const token = "bio-overwrite-token-xyz"
+	t.Setenv("BIOLOGY_INTEGRATION_TOKEN", token)
+	_, h, _ := setupGradingChannelTestApp(t, true)
+	cookieA := loginTestCookie(t, h, "teacherA", "teacherA-pass-1")
+
+	webPost := func(body string, extraHeaders map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/biology/library/grading-pack", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Biology-Library", "1")
+		req.AddCookie(cookieA)
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	personalReq := httptest.NewRequest(http.MethodPost, "/biology/library/personal", strings.NewReader(`{"bag":[],"editions":[{"id":"ed-a","name":"A卷","ids":["q1"]}]}`))
+	personalReq.Header.Set("Content-Type", "application/json")
+	personalReq.Header.Set("X-Biology-Library", "1")
+	personalReq.AddCookie(cookieA)
+	personalRec := httptest.NewRecorder()
+	h.ServeHTTP(personalRec, personalReq)
+	if personalRec.Code != 204 {
+		t.Fatalf("seed personal failed: %d %s", personalRec.Code, personalRec.Body.String())
+	}
+
+	packWithTime := func(note, generatedAt string) string {
+		raw := sampleGradingPackJSON("5E189D8EE1", note)
+		return `{"generated_at":"` + generatedAt + `",` + strings.TrimPrefix(raw, "{")
+	}
+
+	// First write -> 200.
+	packA := packWithTime("答出叶绿体得2分", "2026-12-20T08:00:00+08:00")
+	if rec := webPost(`{"editionId":"ed-a","pack":`+packA+`}`, nil); rec.Code != http.StatusOK {
+		t.Fatalf("first pack write failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Only generated_at changes -> substantive content is identical -> idempotent 200 without confirm.
+	packB := packWithTime("答出叶绿体得2分", "2026-12-20T09:30:00+08:00")
+	if rec := webPost(`{"editionId":"ed-a","pack":`+packB+`}`, nil); rec.Code != http.StatusOK {
+		t.Fatalf("generated_at-only change should be 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Push one stats batch so batchCount is reported.
+	statsReq := httptest.NewRequest(http.MethodPost, "/biology/api/v1/grading-stats/5E189D8EE1", strings.NewReader(`{"batch_id":"B-20261220-01","class_name":"高三1班","stats":[{"n":1,"total":40,"missed":8,"max":2,"mean":1.6,"lossRate":0.2}]}`))
+	statsReq.Header.Set("Authorization", "Bearer "+token)
+	statsReq.Header.Set("Content-Type", "application/json")
+	statsRec := httptest.NewRecorder()
+	h.ServeHTTP(statsRec, statsReq)
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("push stats failed: %d %s", statsRec.Code, statsRec.Body.String())
+	}
+
+	// Substantive change without confirmation -> 409 with code/batchCount/updatedAt.
+	packC := packWithTime("更新细则：叶绿体或叶绿体基质均得2分", "2026-12-20T10:00:00+08:00")
+	rec409 := webPost(`{"editionId":"ed-a","pack":`+packC+`}`, nil)
+	if rec409.Code != http.StatusConflict {
+		t.Fatalf("substantive overwrite should be 409, got %d %s", rec409.Code, rec409.Body.String())
+	}
+	var resp struct {
+		Code       string `json:"code"`
+		Error      string `json:"error"`
+		UpdatedAt  string `json:"updatedAt"`
+		BatchCount int    `json:"batchCount"`
+	}
+	if err := json.Unmarshal(rec409.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != "pack_exists" || resp.BatchCount != 1 || resp.UpdatedAt == "" ||
+		resp.Error != "该试卷编号已有批改包或阅卷成绩，直接覆盖会影响已印出旧卷的阅卷口径" {
+		t.Fatalf("unexpected 409 response: %+v", resp)
+	}
+
+	// Confirm via header -> 200.
+	if rec := webPost(`{"editionId":"ed-a","pack":`+packC+`}`, map[string]string{"X-Confirm-Overwrite": "1"}); rec.Code != http.StatusOK {
+		t.Fatalf("header-confirmed overwrite failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Another substantive change confirms via body flag -> 200.
+	packD := packWithTime("再次修订：答对任意一项得1分", "2026-12-20T11:00:00+08:00")
+	if rec := webPost(`{"editionId":"ed-a","confirmOverwrite":true,"pack":`+packD+`}`, nil); rec.Code != http.StatusOK {
+		t.Fatalf("body-confirmed overwrite failed: %d %s", rec.Code, rec.Body.String())
 	}
 }

@@ -829,10 +829,9 @@ const selectionTools = {
     confirmOverview(){
       const item=this.overviewItem;
       if(this.gradeEdition && item){
-        this.editions.unshift(item);
-        try{this.save()}catch(e){this.editions.shift();this.gradeError=e.message;this.$refs.paperOverview?.close();return}
-        this.$refs.paperOverview?.close();this.overviewItem=null;this.closeGradeTab(true);this.gradeDraft=null;this.gradeEdition=null;
-        location.hash='review/'+encodeURIComponent(item.id);this.syncPage();return;
+        this.$refs.paperOverview?.close();
+        this.gradeError='请在评分细则页使用「保存修改（更新本卷）」或「另存为新卷」。';
+        return;
       }
       if(!item || this.overviewSignature!==this.basketSignature){this.notify('题目已变更，请返回重新核对。');if(this.page==='评分细则'){this.gradeError=this.msg;this.$refs.paperOverview?.close()}return}
       const draft=this.bag;
@@ -1269,7 +1268,19 @@ const selectionTools = {
           choiceMarksWithMm:layout.choiceMarksWithMm
         });
         assertGradingPackConsistent(pack);
-        await uploadGradingPackToServer(edition.id,pack);
+        try{
+          await uploadGradingPackToServer(edition.id,pack);
+        }catch(packErr){
+          if(packErr?.status===409 && packErr?.code==='pack_exists'){
+            const confirmed=await this.confirmGradingPackOverwrite(packErr.data||{});
+            if(!confirmed){
+              this.wordNotice={id:edition.id,text:'已保留旧批改包，未覆盖。'};
+              this.notify('已保留旧批改包，未覆盖');
+              return;
+            }
+            await uploadGradingPackToServer(edition.id,pack,{confirmOverwrite:true});
+          }else throw packErr;
+        }
         this.wordNotice={id:edition.id,text:'已同步批改包（卷号 '+paperId+'，共 '+(layout.pageCount||'?')+' 页），阅卷系统可直接免传文件拉取。'};
         this.notify('已同步批改包（卷号 '+paperId+'）');
         if(this.review?.id===edition.id)void this.loadRemoteGradingStats(edition);
@@ -1483,7 +1494,8 @@ const selectionTools = {
     applyScores(){
       const review=this.review;
       if(!review)return;
-      const oldStats=review.stats,oldMarked=review.marked,oldWrong=this.wrong;
+      const oldStats=review.stats,oldMarked=review.marked,oldWrong=this.wrong,oldStatsStale=review.statsStale;
+      delete review.statsStale;
       review.stats=this.scorePreview.map(r=>({
         n:r.n,missed:r.missed,total:r.total,
         ...(r.lossRate!=null?{lossRate:Number(r.lossRate.toFixed(4))}:{}),
@@ -1501,7 +1513,7 @@ const selectionTools = {
         }
       }
       if(this.scoreMarks.length){review.marked=[...markSet];this.wrong=[...wrongSet]}
-      if(!this.persist(()=>{review.stats=oldStats;review.marked=oldMarked;this.wrong=oldWrong}))return;
+      if(!this.persist(()=>{review.stats=oldStats;review.marked=oldMarked;this.wrong=oldWrong;if(oldStatsStale===undefined)delete review.statsStale;else review.statsStale=oldStatsStale}))return;
       const markedCount=this.scoreMarks.length;
       this.resetScores();this.scoreTab=false;
       if(markedCount){

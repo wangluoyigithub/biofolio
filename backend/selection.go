@@ -392,6 +392,10 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, d)
 		return
 	}
+	if r.Method == "GET" && r.URL.Path == "/library/grading-pack/status" {
+		l.handleWebGetGradingPackStatus(w, r, id)
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/library/grading-stats" {
 		l.handleWebGetGradingStats(w, r, id)
 		return
