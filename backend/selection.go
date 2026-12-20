@@ -209,6 +209,10 @@ func (l *libraryPage) serve(w http.ResponseWriter, r *http.Request) {
 	id, _ := r.Context().Value(personalKey{}).(string)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if strings.HasPrefix(r.URL.Path, "/library/agent/") {
+		l.serveAgent(w, r, id)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/") {
 		l.serveGradingMachineAPI(w, r)
 		return
@@ -981,6 +985,26 @@ func (l *libraryPage) bumpRecords() {
 // prepareLibrary creates the tables and moves pre-split baskets to the original teacher.
 func prepareLibrary(db *sql.DB) error {
 	if _, e := db.Exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS library_member_ids(username text primary key,id text not null); CREATE TABLE IF NOT EXISTS library_review_drafts(account text not null,paper text not null,version integer not null,body text not null,primary key(account,paper));CREATE TABLE IF NOT EXISTS library_favorites(account text primary key,marks text not null); CREATE TABLE IF NOT EXISTS library_state(id integer primary key,version integer,body text); INSERT OR IGNORE INTO library_state VALUES(1,0,'{}'); CREATE TABLE IF NOT EXISTS library_records(id text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_personal(account text primary key,body text not null); CREATE TABLE IF NOT EXISTS library_grading_packs(paper_id text primary key,account text not null,edition_id text not null,schema_version text not null,raw_json text not null,updated_at text not null); CREATE TABLE IF NOT EXISTS library_grading_stats(paper_id text not null,batch_id text not null,class_name text not null default '',pushed_at text not null,stats_json text not null,updated_at text not null,primary key(paper_id,batch_id))"); e != nil {
+		return e
+	}
+	if _, e := db.Exec(`CREATE TABLE IF NOT EXISTS library_agent_drafts(
+        id text primary key,
+        account text not null,
+        kind text not null,
+        target text not null,
+        base_hash text not null,
+        proposal_json text not null,
+        status text not null,
+        created_at text not null
+      );
+      CREATE TABLE IF NOT EXISTS library_agent_audit(
+        id integer primary key,
+        account text not null,
+        operation text not null,
+        target text not null,
+        result text not null,
+        created_at text not null
+      );`); e != nil {
 		return e
 	}
 	if err := ensureGradingStatsClassNameColumn(db); err != nil {
