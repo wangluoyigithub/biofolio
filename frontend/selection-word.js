@@ -1,5 +1,64 @@
 // Turn the same saved question faces shown in the reader into editable Word content.
 const plainBlocks = text => sciText(String(text || '')).split(/\r?\n/).map(line=>'<p>'+escapeDoc(line)+'</p>').join('');
+// BIO-021: default-format paper header settings (three-line formal exam header).
+// The stored edition name keeps its 「（评分版）」 suffix; only export strips it.
+const DEFAULT_PAPER_SUBTITLE = '九年级生物试卷';
+const DEFAULT_PAPER_MINUTES = 60;
+const DEFAULT_PAPER_SUBTITLE_KEY = 'biofolio-default-paper-subtitle';
+const DEFAULT_PAPER_MINUTES_KEY = 'biofolio-default-paper-minutes';
+function stripGradingEditionSuffix(name) {
+  const raw = String(name || '').trim();
+  const stripped = raw.replace(/[\s\u3000]*[（(]\s*评分版\s*[）)]\s*$/u, '').trim();
+  return stripped || '生物试卷';
+}
+function readDefaultPaperSubtitle() {
+  try {
+    const value = localStorage.getItem(DEFAULT_PAPER_SUBTITLE_KEY);
+    return value === null ? DEFAULT_PAPER_SUBTITLE : value;
+  } catch {
+    return DEFAULT_PAPER_SUBTITLE;
+  }
+}
+function readDefaultPaperMinutes() {
+  try {
+    const raw = localStorage.getItem(DEFAULT_PAPER_MINUTES_KEY);
+    if (raw === null) return DEFAULT_PAPER_MINUTES;
+    const minutes = Number(raw);
+    return Number.isFinite(minutes) && minutes > 0 ? Math.round(minutes) : DEFAULT_PAPER_MINUTES;
+  } catch {
+    return DEFAULT_PAPER_MINUTES;
+  }
+}
+function normalizeDefaultPaperHeader(opts = {}) {
+  const has = key => opts && Object.prototype.hasOwnProperty.call(opts, key);
+  const subtitle = has('subtitle')
+    ? String(opts.subtitle ?? '').trim()
+    : String(readDefaultPaperSubtitle()).trim();
+  let minutes = has('minutes') ? Number(opts.minutes) : readDefaultPaperMinutes();
+  if (!Number.isFinite(minutes) || minutes <= 0) minutes = DEFAULT_PAPER_MINUTES;
+  return { subtitle, minutes: Math.round(minutes) };
+}
+function editionPrintTotalScore(edition, items = []) {
+  const grading = edition?.grading;
+  let total = Number(grading?.total);
+  if (Number.isFinite(total) && total > 0) return total;
+  if (grading?.items) {
+    total = 0;
+    for (const item of items) total += Number(grading.items[item?.q?.id]?.points) || 0;
+    if (total > 0) return total;
+  }
+  total = 0;
+  for (const item of items) {
+    total += Number(item?.q?.points ?? item?.q?.score ?? item?.points ?? item?.score) || 0;
+  }
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+function defaultPaperExamMetaText(total, minutes) {
+  const time = `考试时间 ${minutes} 分钟`;
+  if (!(total > 0)) return time;
+  const totalText = Number.isInteger(total) ? String(total) : String(Math.round(total * 10) / 10);
+  return `本试卷满分 ${totalText} 分，${time}`;
+}
 // Drop the original paper's number (13. / 例4) from the start of a face.
 function withoutPaperNumber(q,html){
   return String(html||'').replace(/^(<(?:p|div)>\s*)(?:(例\s*\d+)\s*[.．、]?|(\d+)\s*[.．、])[\s　]*/i,(all,start,example,n)=>{
@@ -442,7 +501,7 @@ function blankPrintedAnswer(html,answer){
   return el.innerHTML;
 }
 // mode: 'student' | 'teacher' | 'answers'. A boolean still means teacher / student.
-async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null){
+async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null,headerOpts=null){
   await loadTool('docx');
   if(typeof mode==='boolean')mode=mode?'teacher':'student';
   const teacher=mode==='teacher';
@@ -462,12 +521,21 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
       hasStudentBox=Boolean(docText && docText.includes('{{学号方框}}'));
     }catch{hasStudentBox=false}
   }
-  const blocks=effectiveTemplate?.hasTitle?[]:[heading(edition.name,studentGrading?30:34)];
+  const defaultHeader=!gradingMode && !template;
+  const header=normalizeDefaultPaperHeader(headerOpts || {});
+  const titleText=gradingMode?edition.name:stripGradingEditionSuffix(edition.name);
+  const blocks=effectiveTemplate?.hasTitle?[]:[heading(titleText,studentGrading?30:34)];
+  if(defaultHeader){
+    if(header.subtitle){
+      blocks.push(new docx.Paragraph({alignment:docx.AlignmentType.CENTER,spacing:{before:0,after:60},keepNext:true,children:[new docx.TextRun({text:header.subtitle,bold:true,size:24})]}));
+    }
+    blocks.push(new docx.Paragraph({alignment:docx.AlignmentType.CENTER,spacing:{before:0,after:120},keepNext:true,children:[new docx.TextRun({text:defaultPaperExamMetaText(editionPrintTotalScore(edition,items),header.minutes),size:21,color:'222222'})]}));
+  }
   const grading=edition.grading;
   const studentMetaPara = (studentGrading && grading)
     ? new docx.Paragraph({alignment:docx.AlignmentType.CENTER,snapToGrid:false,spacing:{before:0,after:40,line:260},children:[new docx.TextRun({text:[edition.purpose,'满分 '+grading.total+' 分',items.length+' 道题'].filter(Boolean).join('　·　'),size:18,color:'444444'})]})
     : null;
-  if(grading && !studentGrading){
+  if(grading && !studentGrading && !defaultHeader){
     blocks.push(heading('满分 '+grading.total+' 分',24));
   }
   if(studentGrading && !hasStudentBox){
@@ -504,7 +572,7 @@ async function makeEditionWord(edition,items,mode,template=null,gradingOpts=null
   }
   if(effectiveTemplate){
     const patches={
-      '试卷名称':{type:docx.PatchType.PARAGRAPH,children:[new docx.TextRun(edition.name)]},
+      '试卷名称':{type:docx.PatchType.PARAGRAPH,children:[new docx.TextRun(titleText)]},
       '试题':{type:docx.PatchType.DOCUMENT,children:blocks}
     };
     if(hasStudentBox){

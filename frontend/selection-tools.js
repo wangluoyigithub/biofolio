@@ -1053,7 +1053,8 @@ const selectionTools = {
             gradingOpts={enabled:true,schoolHeader:this.schoolHeader||''};
           }
         }
-        const blob=await makeEditionWord(edition,items,mode,template,gradingOpts);
+        const headerOpts=gradingMode?null:this.defaultPaperHeaderOpts?.()||null;
+        const blob=await makeEditionWord(edition,items,mode,template,gradingOpts,headerOpts);
         const url=URL.createObjectURL(blob),link=document.createElement('a');
         link.href=url;link.download=edition.name.replace(/[\\/:*?"<>|]/g,'_')+'（'+({teacher:'解析版',answers:'答案及评分标准'}[mode]||'学生版')+'）.docx';
         link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
@@ -1066,7 +1067,7 @@ const selectionTools = {
           try{
             const estPages=gradingMode
               ? (await paginateStudentPaper(edition,items,{studentIdDigits:this.studentIdDigits,schoolHeader:gradingOpts?.schoolHeader||'',safetyRatio:0.99})).pageCount
-              : countPrintSheets(await buildEditionPrintHtml(edition,items,'student'));
+              : countPrintSheets(await buildEditionPrintHtml(edition,items,'student',this.defaultPaperHeaderOpts?.()));
             pageWarn=practicePageWarning(edition,estPages,{estimated:true,grading:gradingMode});
           }catch{}
         }
