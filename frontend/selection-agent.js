@@ -1,7 +1,7 @@
 // 中文原生智能体入口。所有数据请求都走登录后的同源业务接口；写入永远
 // 先生成草案，再由教师明确确认，并交回 BIO-022 页面完成最终保存。
 const agentAssistant={
-  data(){return{agentExams:[],agentTarget:'',agentKind:'question',agentInstruction:'',agentBusy:false,agentNotice:'',agentResult:null,agentDraft:null,agentOpen:false}},
+  data(){return{agentExams:[],agentTarget:'',agentKind:'question',agentInstruction:'',agentRubricText:'',agentBusy:false,agentNotice:'',agentResult:null,agentDraft:null,agentOpen:false}},
   methods:{
     async openAgent(){
       this.agentOpen=true;this.agentNotice='';this.agentResult=null;
@@ -33,7 +33,7 @@ const agentAssistant={
       if(!this.agentTarget||!this.agentInstruction.trim()){this.agentNotice='请填写目标和希望智能体做什么。';return}
       this.agentBusy=true;this.agentNotice='正在生成待核对草案…';this.agentDraft=null;
       try{
-        const r=await libraryPost('agent/draft',{kind:this.agentKind,target:this.agentTarget,instruction:this.agentInstruction});
+        const r=await libraryPost('agent/draft',{kind:this.agentKind,target:this.agentTarget,instruction:this.agentInstruction,proposedRubric:this.agentRubricText});
         const data=await r.json();this.agentDraft=data.draft;this.agentNotice='草案已生成，尚未写入正式资料。';
       }catch(error){this.agentNotice=error.message||'草案生成失败，请重试。'}finally{this.agentBusy=false}
     },
@@ -41,7 +41,7 @@ const agentAssistant={
       const d=this.agentDraft;if(!d||!confirm('这一步只会记录“交给 BIO-022 页面确认”的操作，不会绕过保护直接改正式评分数据。确认继续吗？'))return
       this.agentBusy=true;this.agentNotice='正在记录确认…';
       try{
-        const r=await libraryPost('agent/apply',{draftId:d.draftId,confirmed:true,idempotencyKey:(crypto.randomUUID?.()||String(Date.now())),expectedHash:d.baseHash,reason:this.agentInstruction});
+        const r=await libraryPost('agent/apply',{draftId:d.draftId,confirmed:true,idempotencyKey:(crypto.randomUUID?.()||String(Date.now())),expectedHash:d.baseHash,reason:this.agentInstruction,newRubric:d.newRubric||this.agentRubricText});
         const data=await r.json();this.agentResult=data.result;this.agentNotice='已记录确认，请回到评分细则页面核对并完成受保护保存。';
       }catch(error){this.agentNotice=error.message||'确认失败，未写入。'}finally{this.agentBusy=false}
     }

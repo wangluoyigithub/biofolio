@@ -7,14 +7,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -45,15 +49,150 @@ type bridge struct {
 }
 
 func main() {
+	httpListen := flag.String("http", "", "以 Streamable HTTP 方式监听的本机或内网地址（例如 127.0.0.1:18766）；留空则使用 stdio")
+	flag.Parse()
+	if strings.TrimSpace(*httpListen) == "" {
+		*httpListen = strings.TrimSpace(os.Getenv("BIOFOLIO_MCP_HTTP_LISTEN"))
+	}
 	b, err := newBridge()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "biofolio-mcp:", err)
 		os.Exit(1)
 	}
+	if strings.TrimSpace(*httpListen) != "" {
+		if err := serveHTTPMCP(b, strings.TrimSpace(*httpListen), os.Getenv("BIOFOLIO_MCP_TOKEN")); err != nil {
+			fmt.Fprintln(os.Stderr, "biofolio-mcp:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := b.loop(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "biofolio-mcp:", err)
 		os.Exit(1)
 	}
+}
+
+func safeListenHost(host string) bool {
+	host = strings.Trim(host, "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
+func serveHTTPMCP(b *bridge, addr, token string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errors.New("HTTP MCP 监听地址无效，例如 127.0.0.1:18766")
+	}
+	if n, convErr := strconv.Atoi(port); convErr != nil || n < 1 || n > 65535 {
+		return errors.New("HTTP MCP 端口无效")
+	}
+	if !safeListenHost(host) {
+		return errors.New("HTTP MCP 只允许监听 localhost、回环或显式内网 IP；公网访问请通过受保护的 HTTPS 反向代理")
+	}
+	token = strings.TrimSpace(token)
+	if len(token) < 16 {
+		return errors.New("HTTP MCP 必须通过环境变量 BIOFOLIO_MCP_TOKEN 提供至少 16 个字符的 Bearer Token")
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           httpMCPHandler(b, token),
+		ReadHeaderTimeout: 8 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	log.Printf("Biofolio MCP Streamable HTTP 监听 http://%s/mcp（Bearer 鉴权）", addr)
+	return srv.ListenAndServe()
+}
+
+func mcpAuthorized(r *http.Request, token string) bool {
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return false
+	}
+	got := auth[len(prefix):]
+	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+}
+
+func writeMCPHTTPError(w http.ResponseWriter, status, code int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: code, Message: message}})
+}
+
+func httpMCPHandler(b *bridge, token string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, `{"ok":true,"service":"biofolio-mcp","transport":"streamable-http","protocolVersion":"2025-03-26"}`)
+	})
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !mcpAuthorized(r, token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="biofolio-mcp"`)
+			writeMCPHTTPError(w, http.StatusUnauthorized, -32001, "缺少或无效的 MCP Bearer Token")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodDelete:
+			w.Header().Set("Allow", http.MethodPost)
+			writeMCPHTTPError(w, http.StatusMethodNotAllowed, -32000, "此 HTTP MCP 为无状态模式，不提供 SSE 推送或会话删除，请使用 POST /mcp")
+			return
+		case http.MethodPost:
+		default:
+			w.Header().Set("Allow", http.MethodPost)
+			writeMCPHTTPError(w, http.StatusMethodNotAllowed, -32000, "只支持 POST /mcp")
+			return
+		}
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			writeMCPHTTPError(w, http.StatusUnsupportedMediaType, -32600, "Content-Type 必须是 application/json")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeMCPHTTPError(w, http.StatusBadRequest, -32700, "MCP 请求过大或读取失败")
+			return
+		}
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 {
+			writeMCPHTTPError(w, http.StatusBadRequest, -32700, "MCP 请求为空")
+			return
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(data, &req); err != nil {
+			writeMCPHTTPError(w, http.StatusBadRequest, -32700, "JSON 格式无效")
+			return
+		}
+		if req.JSONRPC != "2.0" || req.Method == "" {
+			writeMCPHTTPError(w, http.StatusBadRequest, -32600, "JSON-RPC 请求格式无效")
+			return
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			_, _, _ = b.call(req.Method, req.Params)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		resp := b.handle(req)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	return mux
 }
 
 func newBridge() (*bridge, error) {
@@ -197,11 +336,11 @@ func toolCatalog() []map[string]any {
 		{"name": "draft_consistency_fix", "description": "生成一致性修复草案，不直接写入", "inputSchema": toolSchema(map[string]any{"target": target, "instruction": map[string]any{"type": "string"}}, []string{"target", "instruction"})},
 		{"name": "draft_release_plan", "description": "生成发布计划草案", "inputSchema": toolSchema(map[string]any{"instruction": map[string]any{"type": "string"}}, []string{"instruction"})},
 		{"name": "draft_rollback_plan", "description": "生成回滚计划草案", "inputSchema": toolSchema(map[string]any{"instruction": map[string]any{"type": "string"}}, []string{"instruction"})},
-		{"name": "apply_rubric_revision", "description": "确认并记录交给 BIO-022 页面处理；不会绕过保护直接改库", "inputSchema": toolSchema(map[string]any{"draftId": map[string]any{"type": "string"}, "confirmed": map[string]any{"type": "boolean"}, "idempotencyKey": map[string]any{"type": "string"}, "expectedHash": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string"}}, []string{"draftId", "confirmed", "idempotencyKey", "expectedHash", "reason"})},
+		{"name": "apply_rubric_revision", "description": "在 BIO-022 兼容的业务接口中保存评分细则，要求确认、版本和原因", "inputSchema": toolSchema(map[string]any{"draftId": map[string]any{"type": "string"}, "confirmed": map[string]any{"type": "boolean"}, "idempotencyKey": map[string]any{"type": "string"}, "expectedHash": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string"}, "newRubric": map[string]any{"type": "string"}}, []string{"draftId", "confirmed", "idempotencyKey", "expectedHash", "reason", "newRubric"})},
 		{"name": "apply_batch_rubric_revision", "description": "批量写入暂不开放，避免绕过逐项确认", "inputSchema": toolSchema(map[string]any{}, nil)},
 		{"name": "rerun_synthetic_grading", "description": "重新执行合成批改（当前仅页面人工触发）", "inputSchema": toolSchema(map[string]any{}, nil)},
 		{"name": "create_release_candidate", "description": "创建发布候选（当前只读）", "inputSchema": toolSchema(map[string]any{}, nil)},
-		{"name": "rollback_revision", "description": "回滚评分细则（当前必须在页面人工确认）", "inputSchema": toolSchema(map[string]any{}, nil)},
+		{"name": "rollback_revision", "description": "在确认后恢复到该草案的修改前版本", "inputSchema": toolSchema(map[string]any{"draftId": map[string]any{"type": "string"}, "confirmed": map[string]any{"type": "boolean"}, "idempotencyKey": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string"}}, []string{"draftId", "confirmed", "idempotencyKey", "reason"})},
 	}
 }
 
@@ -262,6 +401,9 @@ func (b *bridge) callTool(name string, args json.RawMessage) (any, int, error) {
 	}
 	if name == "apply_rubric_revision" {
 		return b.post("/library/agent/apply", input)
+	}
+	if name == "rollback_revision" {
+		return b.post("/library/agent/rollback", input)
 	}
 	if strings.HasPrefix(name, "draft_") || strings.HasPrefix(name, "apply_") || name == "rerun_synthetic_grading" || name == "create_release_candidate" || name == "rollback_revision" {
 		return map[string]any{"content": []any{map[string]any{"type": "text", "text": "当前版本为安全起步版：该操作暂不自动执行，请回到 Biofolio 页面，在确认和现有保护流程下完成。"}}}, 0, nil

@@ -993,9 +993,13 @@ func prepareLibrary(db *sql.DB) error {
         kind text not null,
         target text not null,
         base_hash text not null,
+        base_version integer not null default 0,
         proposal_json text not null,
         status text not null,
-        created_at text not null
+        created_at text not null,
+        idempotency_key text,
+        before_json text,
+        after_json text
       );
       CREATE TABLE IF NOT EXISTS library_agent_audit(
         id integer primary key,
@@ -1003,9 +1007,35 @@ func prepareLibrary(db *sql.DB) error {
         operation text not null,
         target text not null,
         result text not null,
-        created_at text not null
+        created_at text not null,
+        idempotency_key text,
+        before_json text,
+        after_json text
       );`); e != nil {
 		return e
+	}
+	for _, column := range []string{
+		"base_version integer not null default 0",
+		"idempotency_key text",
+		"before_json text",
+		"after_json text",
+	} {
+		name := strings.Fields(column)[0]
+		var count int
+		if err := db.QueryRow("select count(*) from pragma_table_info('library_agent_drafts') where name=?", name).Scan(&count); err == nil && count == 0 {
+			if _, err := db.Exec("alter table library_agent_drafts add column " + column); err != nil {
+				return err
+			}
+		}
+	}
+	for _, column := range []string{"idempotency_key text", "before_json text", "after_json text"} {
+		name := strings.Fields(column)[0]
+		var count int
+		if err := db.QueryRow("select count(*) from pragma_table_info('library_agent_audit') where name=?", name).Scan(&count); err == nil && count == 0 {
+			if _, err := db.Exec("alter table library_agent_audit add column " + column); err != nil {
+				return err
+			}
+		}
 	}
 	if err := ensureGradingStatsClassNameColumn(db); err != nil {
 		return err
