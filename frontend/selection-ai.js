@@ -58,10 +58,92 @@ function aiQuestionParts(q) {
   return {text, images};
 }
 
+// Image questions used to send every original data URL as-is. Large or repeated
+// figures inflate the request body and vision tokens, which can hit gateway 504s.
+const AI_IMAGE_MAX_EDGE=1600;
+const AI_IMAGE_MAX_BYTES=400*1024;
+const AI_IMAGE_QUALITIES=[0.82,0.72,0.62,0.52];
+
+function dataUrlByteLength(url){
+  const comma=url.indexOf(',');
+  if(comma<0)return url.length;
+  const head=url.slice(0,comma),payload=url.slice(comma+1);
+  if(!/;base64/i.test(head))return payload.length;
+  const padding=payload.endsWith('==')?2:payload.endsWith('=')?1:0;
+  return Math.max(0,Math.floor(payload.length*3/4)-padding);
+}
+
+function loadImageForAI(src){
+  return new Promise((resolve,reject)=>{
+    const img=new Image();
+    img.onload=()=>resolve(img);
+    img.onerror=()=>reject(Error('图片无法读取'));
+    img.src=src;
+  });
+}
+
+async function compactImageForAI(src){
+  if(!/^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(src)||
+     typeof document==='undefined'||typeof Image==='undefined')return src;
+  let img;
+  try{img=await loadImageForAI(src)}catch{return src}
+  const width=img.naturalWidth||img.width,height=img.naturalHeight||img.height;
+  if(!width||!height)return src;
+  if(width<=AI_IMAGE_MAX_EDGE && height<=AI_IMAGE_MAX_EDGE && dataUrlByteLength(src)<=AI_IMAGE_MAX_BYTES)return src;
+  const pngSource=/^data:image\/png;base64,/i.test(src);
+  let edge=AI_IMAGE_MAX_EDGE,best=src,bestBytes=dataUrlByteLength(src);
+  for(let attempt=0;attempt<5;attempt++){
+    const ratio=Math.min(1,edge/Math.max(width,height));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(width*ratio));
+    canvas.height=Math.max(1,Math.round(height*ratio));
+    const ctx=canvas.getContext('2d');
+    if(ctx){
+      ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.imageSmoothingEnabled=true;if('imageSmoothingQuality' in ctx)ctx.imageSmoothingQuality='high';
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      if(pngSource&&attempt===0){
+        const png=canvas.toDataURL('image/png'),bytes=dataUrlByteLength(png);
+        if(bytes<=AI_IMAGE_MAX_BYTES)return png;
+        if(bytes<bestBytes){best=png;bestBytes=bytes}
+      }
+      for(const quality of AI_IMAGE_QUALITIES){
+        const jpeg=canvas.toDataURL('image/jpeg',quality),bytes=dataUrlByteLength(jpeg);
+        if(bytes<=AI_IMAGE_MAX_BYTES)return jpeg;
+        if(bytes<bestBytes){best=jpeg;bestBytes=bytes}
+      }
+    }
+    if(edge<=640)break;
+    edge=Math.max(640,Math.round(edge*0.75));
+  }
+  return best;
+}
+
+async function prepareAIImages(images){
+  const seen=new Set(),resolved=[];
+  for(const src of images||[]){
+    if(typeof src!=='string'||!src||seen.has(src))continue;
+    seen.add(src);
+    const inline=await inlinePicture(src);
+    if(typeof inline!=='string'||!inline)continue;
+    resolved.push(inline);
+  }
+  const unique=new Set(),prepared=[];
+  for(const src of resolved){
+    if(unique.has(src))continue;
+    unique.add(src);
+    prepared.push(await compactImageForAI(src));
+  }
+  return [...new Set(prepared)];
+}
+
 async function requestQuestionAI(connection, instruction, images = []) {
-  images=await Promise.all(images.map(inlinePicture));
-  const content = images.length ? [{type:'text', text:instruction},
-    ...images.map(url => ({type:'image_url', image_url:{url}}))] : instruction;
+  let content = instruction;
+  if(images?.length){
+    const prepared=await prepareAIImages(images);
+    if(prepared.length)content=[{type:'text', text:instruction},
+      ...prepared.map(url => ({type:'image_url', image_url:{url}}))];
+  }
   let response;
   try {
     const viaNAS=libraryServer?.aiEndpoint===connection.endpoint;
@@ -91,7 +173,7 @@ async function requestQuestionAI(connection, instruction, images = []) {
         }
       }
     } catch {}
-    const hint = {401:'请核对密钥',403:'请核对访问权限',404:'请核对地址和模型',429:'请稍后重试或检查额度',502:'请检查 AI 网关与上游服务的连接',503:'服务暂时不可用'};
+    const hint = {401:'请核对密钥',403:'请核对访问权限',404:'请核对地址和模型',429:'请稍后重试或检查额度',502:'请检查 AI 网关与上游服务的连接',503:'服务暂时不可用',504:'AI 服务或网关超时，题目配图过多或过大时请减少配图后重试，也可稍后再试'};
     throw Error(detail ? '服务返回 ' + response.status + '：' + detail : '服务返回 ' + response.status + '，' + (hint[response.status] || '请检查模型和请求格式，有图的题需要支持图片的模型') + '。');
   }
   const result = (await response.json()).choices?.[0]?.message?.content;
