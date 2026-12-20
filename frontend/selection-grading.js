@@ -229,6 +229,14 @@ const examGrading={
       this.gradeDialogResolve=null;this.gradeDialog=null;
       if(resolve)resolve(value);
     },
+    effectiveRubricText(id, edition=null){
+      for(const fix of [this.fixes?.[id], edition?.fixes?.[id]]){
+        const agent = typeof fix?.agentRubric === 'string' ? fix.agentRubric.trim() : '';
+        if (agent) return agent;
+      }
+      const note = edition?.grading?.items?.[id]?.note;
+      return typeof note === 'string' ? note.trim() : '';
+    },
     showGradeSnapshotError(){
       const issue=this.gradeSnapshotIssue()||'请核对分值，每道大题至少填写一个得分点。';
       this.gradeError=issue;
@@ -254,7 +262,7 @@ const examGrading={
         this.gradeDraft={judgment:prior?.judgment??1,single:prior?.single??2,multi:prior?.multi??3,partial:prior?.partial??1,target:prior?.target??'',rows:questions.map(q=>{
           const kind=basketSection(q),old=prior?.items[q.id];
           const original=String(q.stem||'').match(/^\s*(?:\d+[．.]\s*)?[（(](\d+(?:\.\d+)?)\s*分[）)]/);
-          return {id:q.id,kind,stem:q.stem,original:original?Number(original[1]):null,allocation:kind===3?(old?.parts.join('，')??initialBlankScores(q)):'',note:old?.note||'',isDrawing:kind===3?Boolean(old?.isDrawing || q.type==='作图题' || q.category==='作图题'):false};
+          return {id:q.id,kind,stem:q.stem,original:original?Number(original[1]):null,allocation:kind===3?(old?.parts.join('，')??initialBlankScores(q)):'',note:this.effectiveRubricText(q.id,edition)||old?.note||'',isDrawing:kind===3?Boolean(old?.isDrawing || q.type==='作图题' || q.category==='作图题'):false};
         })};
         this.gradeBaseline=this.gradeDraftSnapshot();
       }
@@ -489,11 +497,22 @@ const examGrading={
         edition.grading=JSON.parse(JSON.stringify(g));
         edition.updatedAt=new Date().toLocaleString('zh-CN');
         if(oldPaperId!==newPaperId&&Array.isArray(edition.stats)&&edition.stats.length)edition.statsStale=true;
+        const prevFixes={};
+        for(const id of Object.keys(g.items||{})){
+          const fix=this.fixes?.[id];
+          if(!fix || typeof fix.agentRubric!=='string')continue;
+          prevFixes[id]=fix;
+          const nextNote=String(g.items[id]?.note||'').trim();
+          const nextFix={...fix};
+          if(nextNote)nextFix.agentRubric=nextNote;else delete nextFix.agentRubric;
+          if(Object.keys(nextFix).length)this.fixes[id]=nextFix;else delete this.fixes[id];
+        }
         const undo=()=>{
           if(prev.grading===undefined)delete edition.grading;else edition.grading=prev.grading;
           if(prev.updatedAt===undefined)delete edition.updatedAt;else edition.updatedAt=prev.updatedAt;
           if(prev.statsStale===undefined)delete edition.statsStale;else edition.statsStale=prev.statsStale;
           edition.date=prev.date;edition.name=prev.name;edition.id=prev.id;
+          for(const [id,fix] of Object.entries(prevFixes))this.fixes[id]=fix;
         };
         try{this.save(undo)}catch(e){undo();this.gradeError=e.message;this.notify(e.message);return false}
         const id=edition.id;

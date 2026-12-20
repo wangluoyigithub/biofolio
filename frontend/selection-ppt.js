@@ -2191,7 +2191,8 @@ const pptAndPresenter = {
           ? blankPrintedAnswer(scoredFace(q, grading), shortAnswer(q.answerHtml || plainBlocks(fix.answer || q.answer)))
           : scoredFace(q, grading);
         const typeLabel = q.type === '非选择题' ? primaryType(q) : q.type;
-        const ruleNote = rule ? (markScheme(grading, id) + (rule.note ? '\n' + rule.note : '')) : '';
+        const effectiveNote = typeof this.effectiveRubricText === 'function' ? this.effectiveRubricText(id, edition) : (rule?.note || '');
+        const ruleNote = rule ? (markScheme(grading, id) + (effectiveNote ? '\n' + effectiveNote : '')) : effectiveNote;
         out.push({
           q, n, id, typeLabel,
           points: rule?.points || 0,

@@ -17,10 +17,11 @@ func agentTestPage(t *testing.T) *libraryPage {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
 	if err := prepareLibrary(db); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`insert into library_records(id,body) values(?,?)`, "paper-a", `{"id":"paper-a","paper":true,"name":"光合作用周测","questions":[{"id":"q-a","stem":"叶绿体在哪里？","answer":"叶绿体","a":"依据细胞结构判断","studentName":"不应出现","score":99,"contentHtml":"<p>叶绿体</p>"}]}`); err != nil {
+	if _, err := db.Exec(`insert into library_records(id,body) values(?,?)`, "paper-a", `{"id":"paper-a","paper":true,"name":"光合作用周测","questions":[{"id":"q-a","stem":"叶绿体在哪里？","answer":"叶绿体","a":"依据细胞结构判断","rubric":"旧评分细则：答出叶绿体即可。","studentName":"不应出现","score":99,"contentHtml":"<p>叶绿体</p>"}]}`); err != nil {
 		t.Fatal(err)
 	}
 	return &libraryPage{db: db, dirty: make(chan struct{}, 1)}
@@ -93,6 +94,116 @@ func TestAgentDraftRequiresConfirmationAndIdempotentWrite(t *testing.T) {
 	}
 	if err := l.db.QueryRow("select body from library_state where id=1").Scan(&state); err != nil || strings.Contains(state, "答到叶绿体") {
 		t.Fatalf("rollback did not restore old rubric: %s %v", state, err)
+	}
+}
+
+func TestAgentEffectiveRubricReadbackPreservesOriginal(t *testing.T) {
+	l := agentTestPage(t)
+	readRubric := func() map[string]any {
+		w := agentPost(t, l, "/library/agent/read", `{"kind":"get_rubric","target":"q-a"}`)
+		if w.Code != 200 {
+			t.Fatalf("get_rubric status %d: %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			OK   bool           `json:"ok"`
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || !resp.OK {
+			t.Fatalf("bad get_rubric response: %s %v", w.Body.String(), err)
+		}
+		return resp.Data
+	}
+	before := readRubric()
+	if before["rubric"] != "旧评分细则：答出叶绿体即可。" || before["rubricSource"] != "question" {
+		t.Fatalf("unexpected initial rubric: %#v", before)
+	}
+	w := agentPost(t, l, "/library/agent/draft", `{"kind":"question","target":"q-a","instruction":"修改评分细则","proposedRubric":"新评分细则"}`)
+	var draftResp struct {
+		Draft agentDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &draftResp); err != nil || draftResp.Draft.ID == "" {
+		t.Fatalf("bad draft: %s", w.Body.String())
+	}
+	body := `{"draftId":"` + draftResp.Draft.ID + `","confirmed":true,"idempotencyKey":"rubric-readback-1","expectedHash":"` + draftResp.Draft.BaseHash + `","reason":"教师确认评分细则","newRubric":"新评分细则：1. 叶绿体是光合作用场所；2. 光反应与暗反应均在此完成。"}`
+	unconfirmed := agentPost(t, l, "/library/agent/apply", `{"draftId":"`+draftResp.Draft.ID+`","confirmed":false,"idempotencyKey":"rubric-readback-1","expectedHash":"`+draftResp.Draft.BaseHash+`","reason":"教师确认评分细则","newRubric":"新评分细则：1. 叶绿体是光合作用场所；2. 光反应与暗反应均在此完成。"}`)
+	if unconfirmed.Code != 428 {
+		t.Fatalf("unconfirmed apply must stay blocked: %d %s", unconfirmed.Code, unconfirmed.Body.String())
+	}
+	if got := readRubric(); got["rubric"] != "旧评分细则：答出叶绿体即可。" {
+		t.Fatalf("unconfirmed write changed effective rubric: %#v", got)
+	}
+	applied := agentPost(t, l, "/library/agent/apply", body)
+	if applied.Code != 200 || !strings.Contains(applied.Body.String(), `"status":"applied"`) {
+		t.Fatalf("apply failed: %d %s", applied.Code, applied.Body.String())
+	}
+	after := readRubric()
+	if after["rubric"] != "新评分细则：1. 叶绿体是光合作用场所；2. 光反应与暗反应均在此完成。" ||
+		after["effectiveRubric"] != after["rubric"] || after["rubricSource"] != "agent" ||
+		after["originalRubric"] != "旧评分细则：答出叶绿体即可。" {
+		t.Fatalf("effective rubric readback mismatch: %#v", after)
+	}
+	// get_question must keep the original rubric field while surfacing the effective one.
+	qw := agentPost(t, l, "/library/agent/read", `{"kind":"get_question","target":"q-a"}`)
+	var qresp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Question map[string]any `json:"question"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(qw.Body.Bytes(), &qresp); err != nil || !qresp.OK || qresp.Data.Question["rubric"] != "旧评分细则：答出叶绿体即可。" ||
+		qresp.Data.Question["effectiveRubric"] != after["rubric"] || qresp.Data.Question["rubricSource"] != "agent" {
+		t.Fatalf("get_question effective rubric mismatch: %s", qw.Body.String())
+	}
+	var recordBody string
+	if err := l.db.QueryRow("select body from library_records where id=?", "paper-a").Scan(&recordBody); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(recordBody, "旧评分细则：答出叶绿体即可。") || strings.Contains(recordBody, "新评分细则：1.") {
+		t.Fatalf("original question record was overwritten: %s", recordBody)
+	}
+	repeat := agentPost(t, l, "/library/agent/apply", body)
+	if repeat.Code != 200 || !strings.Contains(repeat.Body.String(), "already_applied") {
+		t.Fatalf("repeat apply not idempotent: %d %s", repeat.Code, repeat.Body.String())
+	}
+	rb := agentPost(t, l, "/library/agent/rollback", `{"draftId":"`+draftResp.Draft.ID+`","confirmed":true,"idempotencyKey":"rubric-readback-rollback","reason":"撤回本次修改"}`)
+	if rb.Code != 200 || !strings.Contains(rb.Body.String(), `"status":"rolled_back"`) {
+		t.Fatalf("rollback failed: %d %s", rb.Code, rb.Body.String())
+	}
+	restored := readRubric()
+	if restored["rubric"] != "旧评分细则：答出叶绿体即可。" || restored["rubricSource"] != "question" {
+		t.Fatalf("rollback did not restore effective rubric: %#v", restored)
+	}
+}
+
+func TestAgentVersionConflictBlocksStaleDraft(t *testing.T) {
+	l := agentTestPage(t)
+	makeDraft := func() agentDraft {
+		w := agentPost(t, l, "/library/agent/draft", `{"kind":"question","target":"q-a","instruction":"修改评分细则","proposedRubric":"草稿"}`)
+		var resp struct {
+			Draft agentDraft `json:"draft"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.Draft.ID == "" {
+			t.Fatalf("draft failed: %d %s", w.Code, w.Body.String())
+		}
+		return resp.Draft
+	}
+	d1, d2 := makeDraft(), makeDraft()
+	apply := func(d agentDraft, key, rubric string) *httptest.ResponseRecorder {
+		return agentPost(t, l, "/library/agent/apply", `{"draftId":"`+d.ID+`","confirmed":true,"idempotencyKey":"`+key+`","expectedHash":"`+d.BaseHash+`","reason":"教师确认","newRubric":"`+rubric+`"}`)
+	}
+	if got := apply(d1, "conflict-1", "第一版评分细则"); got.Code != 200 {
+		t.Fatalf("first apply failed: %d %s", got.Code, got.Body.String())
+	}
+	stale := apply(d2, "conflict-2", "第二版评分细则")
+	if stale.Code != 409 || !strings.Contains(stale.Body.String(), "版本已经变化") {
+		t.Fatalf("stale draft was not blocked: %d %s", stale.Code, stale.Body.String())
+	}
+	var state string
+	if err := l.db.QueryRow("select body from library_state where id=1").Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(state, "第一版评分细则") || strings.Contains(state, "第二版评分细则") {
+		t.Fatalf("stale apply changed state: %s", state)
 	}
 }
 

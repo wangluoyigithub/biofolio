@@ -367,6 +367,9 @@ func (b *bridge) readResource(uri string) (any, int, error) {
 		return nil, -32602, errors.New("资源地址无效")
 	}
 	path := strings.TrimPrefix(uri, prefix)
+	if path == "release/status" {
+		return b.post("/library/agent/read", map[string]any{"kind": "get_release_status"})
+	}
 	parts := strings.Split(path, "/")
 	if len(parts) == 3 && parts[0] == "rubric" && parts[2] == "history" {
 		return b.post("/library/agent/read", map[string]any{"kind": "get_rubric_history", "target": parts[1]})
@@ -375,9 +378,6 @@ func (b *bridge) readResource(uri string) (any, int, error) {
 		return b.post("/library/agent/read", map[string]any{"kind": "get_question_impact", "target": parts[1]})
 	}
 	if len(parts) != 2 {
-		if path == "release/status" {
-			return b.post("/library/agent/read", map[string]any{"kind": "get_release_status"})
-		}
 		return nil, -32602, errors.New("资源地址缺少编号")
 	}
 	kind := map[string]string{"exam": "get_exam", "question": "get_question", "rubric": "get_rubric"}[parts[0]]

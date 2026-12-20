@@ -186,3 +186,50 @@ func TestHTTPMCPListenAndTokenValidation(t *testing.T) {
 		t.Fatalf("private HTTP backend should be allowed: %v", err)
 	}
 }
+
+func TestMCPReleaseStatusResourceAndRubricTool(t *testing.T) {
+	var kinds []string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/library/agent/read" {
+			t.Fatalf("unexpected backend request: %s %s", r.Method, r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		kind, _ := body["kind"].(string)
+		kinds = append(kinds, kind)
+		w.Header().Set("Content-Type", "application/json")
+		switch kind {
+		case "get_release_status":
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"version":"v0.10.8","rollbackAvailable":true}}`)
+		case "get_rubric":
+			if body["target"] != "q-a" {
+				t.Fatalf("unexpected rubric target: %v", body["target"])
+			}
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"rubric":"新评分细则","rubricSource":"agent","originalRubric":"旧评分细则"}}`)
+		default:
+			t.Fatalf("unexpected read kind: %v", body["kind"])
+		}
+	}))
+	defer backend.Close()
+	b := &bridge{base: backend.URL, client: backend.Client()}
+	res, code, err := b.call("resources/read", json.RawMessage(`{"uri":"biofolio://release/status"}`))
+	if err != nil || code != 0 {
+		t.Fatalf("release status resource failed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(mustJSON(res), "v0.10.8") {
+		t.Fatalf("release status response missing version: %s", mustJSON(res))
+	}
+	res, code, err = b.call("tools/call", json.RawMessage(`{"name":"get_rubric","arguments":{"target":"q-a"}}`))
+	if err != nil || code != 0 || !strings.Contains(mustJSON(res), "新评分细则") {
+		t.Fatalf("get_rubric tool failed: code=%d err=%v res=%s", code, err, mustJSON(res))
+	}
+	if strings.Join(kinds, ",") != "get_release_status,get_rubric" {
+		t.Fatalf("unexpected backend kinds: %v", kinds)
+	}
+	_, code, err = b.call("resources/read", json.RawMessage(`{"uri":"biofolio://unknown/x"}`))
+	if err == nil || code != -32602 {
+		t.Fatalf("unknown resource should be rejected: code=%d err=%v", code, err)
+	}
+}

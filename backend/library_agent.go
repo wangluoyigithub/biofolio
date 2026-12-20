@@ -181,6 +181,25 @@ func (l *libraryPage) agentRecord(id string) (map[string]any, error) {
 	return agentMap(raw)
 }
 
+func (l *libraryPage) agentStoredRubric(target string) (string, bool) {
+	var stateRaw string
+	if err := l.db.QueryRow("select body from library_state where id=1").Scan(&stateRaw); err != nil {
+		return "", false
+	}
+	var state map[string]any
+	if json.Unmarshal([]byte(stateRaw), &state) != nil {
+		return "", false
+	}
+	fixes, _ := state["fixes"].(map[string]any)
+	fix, _ := fixes[strings.TrimSpace(target)].(map[string]any)
+	if fix == nil {
+		return "", false
+	}
+	value, ok := fix["agentRubric"].(string)
+	value = strings.TrimSpace(value)
+	return value, ok && value != ""
+}
+
 func (l *libraryPage) agentRevisionSnapshot(target string) (map[string]any, int, error) {
 	question, err := l.agentRead("get_question", target, "")
 	if err != nil {
@@ -291,6 +310,10 @@ func (l *libraryPage) agentRead(kind, target, account string) (any, error) {
 		}
 		return sanitizeAgentValue(map[string]any{"id": record["id"], "name": record["name"], "paper": record["paper"], "questions": questions}), nil
 	case "get_question":
+		// Read the stored agent rubric before opening the records cursor: the
+		// service runs SQLite with MaxOpenConns(1), so a nested query while
+		// rows are open would deadlock.
+		storedRubric, hasStoredRubric := l.agentStoredRubric(target)
 		rows, err := l.db.Query("select id,body from library_records order by rowid")
 		if err != nil {
 			return nil, errors.New("读取题目失败")
@@ -307,7 +330,19 @@ func (l *libraryPage) agentRead(kind, target, account string) (any, error) {
 			}
 			for _, q := range agentQuestions(record) {
 				if qid, _ := q["id"].(string); qid == target {
-					return sanitizeAgentValue(map[string]any{"recordId": rid, "question": agentQuestionSummary(q)}), nil
+					summary := agentQuestionSummary(q)
+					effective, source := summary["rubric"], "question"
+					if effective == nil || effective == "" {
+						if rule, ok := summary["rule"]; ok && rule != nil && rule != "" {
+							effective, source = rule, "rule"
+						}
+					}
+					if hasStoredRubric {
+						effective, source = storedRubric, "agent"
+					}
+					summary["effectiveRubric"] = sanitizeAgentValue(effective)
+					summary["rubricSource"] = source
+					return sanitizeAgentValue(map[string]any{"recordId": rid, "question": summary}), nil
 				}
 			}
 		}
@@ -319,7 +354,23 @@ func (l *libraryPage) agentRead(kind, target, account string) (any, error) {
 		}
 		obj, _ := question.(map[string]any)
 		q, _ := obj["question"].(map[string]any)
-		return map[string]any{"questionId": target, "rubric": q["rubric"], "rule": q["rule"], "analysis": q["a"], "note": "当前项目的正式评分细则以题目/试卷中的版本为准；修改必须经过确认和 BIO-022 保护。"}, nil
+		effective := q["effectiveRubric"]
+		source, _ := q["rubricSource"].(string)
+		result := map[string]any{
+			"questionId":      target,
+			"rubric":          effective,
+			"effectiveRubric": effective,
+			"originalRubric":  q["rubric"],
+			"originalRule":    q["rule"],
+			"rule":            q["rule"],
+			"rubricSource":    source,
+			"analysis":        q["a"],
+			"note":            "当前有效评分细则优先采用教师确认的智能体修改；原始题目字段保持原样，涉及已印旧卷时仍按 BIO-022 保护原批改包。",
+		}
+		if value, ok := l.agentStoredRubric(target); ok {
+			result["agentRubric"] = value
+		}
+		return result, nil
 	case "get_rubric_history":
 		rows, err := l.db.Query("select paper,version,body from library_review_drafts where account=? and paper=? order by version", account, target)
 		if err != nil {
