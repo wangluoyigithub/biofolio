@@ -428,6 +428,92 @@ func (l *libraryPage) accountOwnsEdition(account, editionID string) (bool, error
 	return false, nil
 }
 
+func gradingPackSubstantiveEqual(a, b string) bool {
+	strip := func(raw string) (string, bool) {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return "", false
+		}
+		var clean func(any) any
+		clean = func(node any) any {
+			switch x := node.(type) {
+			case map[string]any:
+				for k, child := range x {
+					switch k {
+					case "generated_at", "generatedAt", "updated_at", "updatedAt":
+						delete(x, k)
+					default:
+						x[k] = clean(child)
+					}
+				}
+				return x
+			case []any:
+				for i := range x {
+					x[i] = clean(x[i])
+				}
+				return x
+			default:
+				return node
+			}
+		}
+		out, err := json.Marshal(clean(v))
+		if err != nil {
+			return "", false
+		}
+		return string(out), true
+	}
+	ca, oka := strip(a)
+	cb, okb := strip(b)
+	return oka && okb && ca == cb
+}
+
+func (l *libraryPage) countGradingStats(paperID string) (int, error) {
+	var n int
+	err := l.db.QueryRow("select count(*) from library_grading_stats where paper_id=?", paperID).Scan(&n)
+	return n, err
+}
+
+func (l *libraryPage) handleWebGetGradingPackStatus(w http.ResponseWriter, r *http.Request, id string) {
+	paperID := strings.TrimSpace(r.URL.Query().Get("paper_id"))
+	if !isValidPaperID(paperID) {
+		writeGradingJSONError(w, http.StatusBadRequest, "invalid_paper_id", "paper_id 须为 10 位大写十六进制")
+		return
+	}
+	type statusResponse struct {
+		Exists     bool   `json:"exists"`
+		UpdatedAt  string `json:"updatedAt"`
+		BatchCount int    `json:"batchCount"`
+	}
+	var owner, updatedAt string
+	err := l.db.QueryRow("select account, updated_at from library_grading_packs where paper_id=?", paperID).Scan(&owner, &updatedAt)
+	exists := true
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+	} else if err != nil {
+		writeGradingJSONError(w, http.StatusInternalServerError, "internal_error", "读取批改包状态失败")
+		return
+	} else if id != "" && owner != id {
+		writeGradingJSONError(w, http.StatusForbidden, "forbidden", "无权查看其他教师的批改包状态")
+		return
+	}
+	batchCount := 0
+	if exists || id == "" {
+		n, err := l.countGradingStats(paperID)
+		if err != nil {
+			writeGradingJSONError(w, http.StatusInternalServerError, "internal_error", "读取阅卷批次失败")
+			return
+		}
+		batchCount = n
+	}
+	writeGradingJSON(w, http.StatusOK, statusResponse{
+		Exists:     exists,
+		UpdatedAt:  updatedAt,
+		BatchCount: batchCount,
+	})
+}
+
 func (l *libraryPage) handleWebPostGradingPack(w http.ResponseWriter, r *http.Request, id string) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxGradingPackBodyBytes))
 	if err != nil {
@@ -445,8 +531,9 @@ func (l *libraryPage) handleWebPostGradingPack(w http.ResponseWriter, r *http.Re
 	}
 
 	var req struct {
-		EditionID string          `json:"editionId"`
-		Pack      json.RawMessage `json:"pack"`
+		EditionID        string          `json:"editionId"`
+		Pack             json.RawMessage `json:"pack"`
+		ConfirmOverwrite bool            `json:"confirmOverwrite"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		http.Error(w, "批改包请求格式无效", http.StatusBadRequest)
@@ -506,14 +593,36 @@ func (l *libraryPage) handleWebPostGradingPack(w http.ResponseWriter, r *http.Re
 	}
 	defer tx.Rollback()
 
-	var existingAccount string
-	err = tx.QueryRow("select account from library_grading_packs where paper_id=?", paperID).Scan(&existingAccount)
-	if err == nil && existingAccount != id && id != "" {
+	confirmOverwrite := req.ConfirmOverwrite ||
+		strings.TrimSpace(r.Header.Get("X-Confirm-Overwrite")) == "1" ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Confirm-Overwrite")), "true")
+
+	var existingAccount, existingRaw, existingUpdatedAt string
+	existing := true
+	err = tx.QueryRow("select account, raw_json, updated_at from library_grading_packs where paper_id=?", paperID).Scan(&existingAccount, &existingRaw, &existingUpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		existing = false
+	} else if err != nil {
+		http.Error(w, "校验批改包归属失败", http.StatusInternalServerError)
+		return
+	}
+	if existing && existingAccount != id && id != "" {
 		http.Error(w, "该试卷批改包归属其他教师，无权覆盖", http.StatusForbidden)
 		return
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "校验批改包归属失败", http.StatusInternalServerError)
+	if existing && !gradingPackSubstantiveEqual(existingRaw, string(packRaw)) && !confirmOverwrite {
+		var batchCount int
+		if err := tx.QueryRow("select count(*) from library_grading_stats where paper_id=?", paperID).Scan(&batchCount); err != nil {
+			http.Error(w, "校验已印旧卷批改包失败", http.StatusInternalServerError)
+			return
+		}
+		setGradingSecurityHeaders(w)
+		writeGradingJSON(w, http.StatusConflict, map[string]any{
+			"code":       "pack_exists",
+			"error":      "该试卷编号已有批改包或阅卷成绩，直接覆盖会影响已印出旧卷的阅卷口径",
+			"updatedAt":  existingUpdatedAt,
+			"batchCount": batchCount,
+		})
 		return
 	}
 

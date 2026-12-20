@@ -88,8 +88,19 @@ function paperSections(items,grading){
   for(const [index,g] of groups.entries()){
     g.title=(numerals[index]||String(index+1))+'、'+basketSections[g.kind];
     if(!grading)continue;
-    const rules={0:'每题 '+(grading.judgment||1)+' 分',1:'每题 '+grading.single+' 分',2:'每题 '+grading.multi+' 分，漏选且无错选得 '+grading.partial+' 分，错选或未选得 0 分',3:'除特别注明外，每空 1 分'};
-    g.title+='（'+(rules[g.kind]||'按题赋分')+'，共 '+g.points+' 分）';
+    const rules={0:'每题 '+(grading.judgment||1)+' 分',1:'每题 '+grading.single+' 分',2:'每题 '+grading.multi+' 分，漏选且无错选得 '+grading.partial+' 分，错选或未选得 0 分'};
+    let rule=rules[g.kind];
+    if(g.kind===3){
+      const values=[];
+      for(const q of g.questions){
+        const item=grading.items?.[q.id];
+        if(item&&item.kind===3&&Array.isArray(item.parts))values.push(...item.parts);
+      }
+      if(!values.length||values.every(v=>v===1))rule='除特别注明外，每空 1 分';
+      else if(values.every(v=>v===values[0]))rule='每空 '+values[0]+' 分';
+      else rule='按空赋分';
+    }
+    g.title+='（'+(rule||'按题赋分')+'，共 '+g.points+' 分）';
   }
   return groups;
 }
@@ -133,13 +144,16 @@ function readMarkProposal(raw, draft, snapshot) {
   return {reason:plan.reason, changes, total, base:JSON.stringify(snapshot)};
 }
 const examGrading={
-  data(){return {gradeHost:null,gradeReturnHash:'#compose',gradeControls:false,gradeIndex:-1,examOverride:null,draftMarks:null,overviewItem:null,gradeDraft:null,gradeError:'',gradeScope:null,gradeEdition:null,gradeIds:'',gradeProposal:null,gradeFeedback:'',gradeRequests:[],gradeBusy:false,gradeRun:0}},
+  data(){return {gradeHost:null,gradeReturnHash:'#compose',gradeControls:false,gradeIndex:-1,examOverride:null,draftMarks:null,overviewItem:null,gradeDraft:null,gradeError:'',gradeScope:null,gradeEdition:null,gradeIds:'',gradeProposal:null,gradeFeedback:'',gradeRequests:[],gradeBusy:false,gradeRun:0,gradeBaseline:'',gradeSaveBusy:false,gradeDialog:null,gradeDialogResolve:null,reviewNotice:null,lastReviewHash:(()=>{try{return sessionStorage.getItem('biofolio-last-review-hash')||''}catch{return ''}})()}},
   mounted(){
     this._gradeBeforeUnload=event=>{if(this.page==='评分细则'&&this.gradeDraft){event.preventDefault();event.returnValue=''}};
     window.addEventListener('beforeunload',this._gradeBeforeUnload);
+    this._gradePackConflictHandler=info=>this.confirmGradingPackOverwrite(info);
+    window.__biofolioConfirmGradingPackOverwrite=this._gradePackConflictHandler;
   },
   beforeUnmount(){
     if(this._gradeBeforeUnload)window.removeEventListener('beforeunload',this._gradeBeforeUnload);
+    if(window.__biofolioConfirmGradingPackOverwrite===this._gradePackConflictHandler)delete window.__biofolioConfirmGradingPackOverwrite;
   },
   computed:{
     gradeGroups(){return this.gradeDraft?paperSections(this.gradeDraft.rows.map(row=>this.gradingQuestion(row.id)),this.gradeSnapshot):[]},
@@ -158,6 +172,7 @@ const examGrading={
       const questions=this.review.ids.map(id=>this.editionQuestion(id)).filter(Boolean);
       return Object.fromEntries(paperSections(questions,this.review.grading).map(group=>[group.questions[0].id,group.title]));
     },
+    gradeDirty(){return !!this.gradeDraft && this.gradeDraftSnapshot()!==this.gradeBaseline},
     gradeSnapshot(){
       const d=this.gradeDraft;if(!d)return null;
       const items={};let total=0;
@@ -176,6 +191,56 @@ const examGrading={
   methods:{
     markScheme,scoredFace,parseBlankScores,
     plainGradeText(text){return plainBlocks(text)},
+    gradeDraftSnapshot(d=this.gradeDraft){
+      if(!d)return '';
+      return JSON.stringify({
+        judgment:d.judgment??1,single:d.single,multi:d.multi,partial:d.partial,target:d.target??'',
+        rows:d.rows.map(row=>({id:row.id,allocation:row.allocation??'',note:row.note??'',isDrawing:!!row.isDrawing}))
+      });
+    },
+    gradeSnapshotIssue(){
+      const d=this.gradeDraft;
+      if(!d)return '评分草稿尚未准备好，请重新进入评分细则。';
+      const valid=v=>typeof v==='number'&&v>0&&Number.isSafeInteger(v*2)&&v<=999;
+      const has=kind=>d.rows.some(r=>r.kind===kind);
+      if(has(0)&&!valid(d.judgment||1))return '判断题每题分值必须是大于 0 的整分或半分，请检查「整卷评分」。';
+      if(has(1)&&!valid(d.single))return '单选题每题分值必须是大于 0 的整分或半分，请检查「整卷评分」。';
+      if(has(2)&&!valid(d.multi))return '多选题全对分值必须是大于 0 的整分或半分，请检查「整卷评分」。';
+      if(has(2)&&(typeof d.partial!=='number'||!Number.isSafeInteger(d.partial*2)||d.partial<0||d.partial>=d.multi))return '多选题漏选分必须是大于等于 0 且低于多选满分的整分或半分，请检查「整卷评分」。';
+      for(let i=0;i<d.rows.length;i++){
+        const row=d.rows[i];if(row.kind!==3)continue;
+        const parts=parseBlankScores(row.allocation);
+        if(!parts)return '第 '+(i+1)+' 题的'+(row.isDrawing?'各要素分值':'各空分值')+'格式不正确，请填写用逗号或空格分隔的正数（如 1，2，2）。';
+        if(parts.reduce((a,b)=>a+b,0)>999)return '第 '+(i+1)+' 题各空分值合计超过 999 分，请检查分值。';
+      }
+      return '';
+    },
+    async askGradeDialog({title,message,buttons}){
+      if(this.gradeDialogResolve){this.gradeDialogResolve(null);this.gradeDialogResolve=null}
+      return new Promise(resolve=>{
+        this.gradeDialogResolve=resolve;
+        this.gradeDialog={title,message,buttons:buttons||[]};
+        this.$nextTick(()=>{const d=this.$refs.gradeDialog;if(d&&!d.open)d.showModal()});
+      });
+    },
+    answerGradeDialog(value){
+      const d=this.$refs.gradeDialog;if(d?.open)d.close();
+      const resolve=this.gradeDialogResolve;
+      this.gradeDialogResolve=null;this.gradeDialog=null;
+      if(resolve)resolve(value);
+    },
+    showGradeSnapshotError(){
+      const issue=this.gradeSnapshotIssue()||'请核对分值，每道大题至少填写一个得分点。';
+      this.gradeError=issue;
+      this.notify(issue);
+      void this.askGradeDialog({title:'无法保存评分细则',message:issue,buttons:[{value:'ok',label:'我知道了',primary:true}]});
+    },
+    clearGradeState(){
+      this.gradeHost=null;this.gradeRun++;this.gradeBusy=false;this.gradeSaveBusy=false;
+      this.gradeDraft=null;this.gradeEdition=null;this.gradeScope=null;this.gradeIds='';
+      this.gradeIndex=-1;this.gradeControls=false;this.gradeProposal=null;this.gradeError='';
+      this.gradeFeedback='';this.gradeRequests=[];this.gradeBaseline='';this.overviewItem=null;
+    },
     beginGrading(questions,scope=null,edition=null){
       if(!questions.length||questions.some(q=>!q)){this.notify('请等卷内题目载入后再设置评分');return false}
       const ids=JSON.stringify(questions.map(q=>[q.id,q.revision||0]));
@@ -191,16 +256,41 @@ const examGrading={
           const original=String(q.stem||'').match(/^\s*(?:\d+[．.]\s*)?[（(](\d+(?:\.\d+)?)\s*分[）)]/);
           return {id:q.id,kind,stem:q.stem,original:original?Number(original[1]):null,allocation:kind===3?(old?.parts.join('，')??initialBlankScores(q)):'',note:old?.note||'',isDrawing:kind===3?Boolean(old?.isDrawing || q.type==='作图题' || q.category==='作图题'):false};
         })};
+        this.gradeBaseline=this.gradeDraftSnapshot();
       }
       if(this.$refs.scopeDialog?.open)this.$refs.scopeDialog.close();
       location.hash='grading';
       this.syncPage();
       return true;
     },
-    closeGradeTab(skipNav=false){
+    async closeGradeTab(skipNav=false){
+      if(skipNav){
+        this.gradeHost=null;this.gradeRun++;this.gradeBusy=false;this.gradeSaveBusy=false;
+        return;
+      }
+      if(this.gradeEdition){
+        const edition=this.gradeEdition;
+        if(this.gradeDirty){
+          const choice=await this.askGradeDialog({
+            title:'放弃修改并返回',
+            message:'还有未保存的评分细则改动，放弃后本次修改会丢失，确定返回吗？',
+            buttons:[
+              {value:'keep',label:'继续修改'},
+              {value:'discard',label:'放弃并返回',danger:true}
+            ]
+          });
+          if(choice!=='discard')return;
+        }
+        this.clearGradeState();
+        if(location.hash==='#grading'){
+          location.hash='review/'+encodeURIComponent(edition.id);
+          this.syncPage();
+        }
+        return;
+      }
       this.gradeHost=null;this.gradeRun++;this.gradeBusy=false;
-      if(!skipNav && location.hash==='#grading'){
-        const back=this.gradeReturnHash||(this.gradeEdition?'#review/'+encodeURIComponent(this.gradeEdition.id):'#compose');
+      if(location.hash==='#grading'){
+        const back=this.gradeReturnHash||'#compose';
         location.hash=back.replace(/^#/,'');
         this.syncPage();
       }
@@ -285,19 +375,187 @@ const examGrading={
       const gap=this.gradeDraft.target-proposal.total;
       this.gradeError=gap?'已应用，当前合计 '+proposal.total+' 分，'+(gap>0?'距目标还差 ':'超出目标 ')+Math.abs(gap)+' 分。':'已应用，已达到目标总分。';
     },
+    gradingCopyName(raw=''){
+      const existing=new Set(this.editions.map(e=>String(e.name||'').trim()));
+      let base=String(raw||'未命名试卷').trim();
+      let had=false;
+      const anySuffix=/（评分版(?:\s*\d+)?）/g;
+      if(anySuffix.test(base)){had=true;base=base.replace(anySuffix,'').replace(/\s{2,}/g,' ').trim()}
+      base=base||'未命名试卷';
+      if(!had){
+        const first=base+'（评分版）';
+        if(!existing.has(first))return first;
+        for(let n=2;;n++){
+          const candidate=base+'（评分版 '+n+'）';
+          if(!existing.has(candidate))return candidate;
+        }
+      }
+      for(let n=2;;n++){
+        const candidate=base+'（评分版 '+n+'）';
+        if(!existing.has(candidate))return candidate;
+      }
+    },
+    async confirmGradingPackOverwrite(info={}){
+      const batches=Number(info?.batchCount)||0;
+      const countText='（及 '+batches+' 批阅卷成绩）';
+      const choice=await this.askGradeDialog({
+        title:'批改包覆盖确认',
+        message:'这份试卷已有旧批改包'+countText+'，直接覆盖会影响已印出的旧卷。只有在确认纸卷尚未印出时，才点『确认覆盖』。',
+        buttons:[
+          {value:'cancel',label:'取消（保留旧包）'},
+          {value:'confirm',label:'确认覆盖',danger:true}
+        ]
+      });
+      return choice==='confirm';
+    },
+    async saveGradeDraftSnapshot(){
+      const edition=this.gradeEdition;
+      const g=this.gradeSnapshot;
+      if(!edition||!g)return null;
+      const oldPaperId=await computePaperId(edition);
+      const newPaperId=await computePaperId({...edition,grading:g});
+      return {edition,grading:g,oldPaperId,newPaperId};
+    },
+    async requestSaveGradeInPlace(){
+      if(this.gradeSaveBusy||!this.gradeEdition)return;
+      const g=this.gradeSnapshot;
+      if(!g){this.showGradeSnapshotError();return}
+      if(g.target!==''&&g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return}
+      const edition=this.gradeEdition;
+      const dirty=this.gradeDirty;
+      this.gradeSaveBusy=true;
+      let oldPaperId='',newPaperId='',packExists=false,batchCount=0,localStats=false;
+      try{
+        oldPaperId=await computePaperId(edition);
+        newPaperId=await computePaperId({...edition,grading:g});
+        const status=libraryServer&&typeof fetchGradingPackStatusFromServer==='function'
+          ? await fetchGradingPackStatusFromServer(oldPaperId).catch(()=>null)
+          : null;
+        localStats=Array.isArray(edition.stats)&&edition.stats.length>0;
+        const knownRemote=this.remoteGradingStats?.editionId===edition.id?Number(this.remoteGradingStats?.batchCount)||0:0;
+        packExists=status?.exists===true;
+        batchCount=Math.max(Number(status?.batchCount)||0,knownRemote);
+      }catch(e){
+        this.gradeSaveBusy=false;
+        this.gradeError='无法计算或核对试卷编号：'+(e?.message||e);
+        this.notify(this.gradeError);
+        return;
+      }
+      this.gradeSaveBusy=false;
+      const hasOld=packExists||batchCount>0||localStats;
+      const changedId=oldPaperId!==newPaperId;
+      if(dirty&&changedId&&hasOld){
+        const choice=await this.askGradeDialog({
+          title:'修改分值会影响试卷编号',
+          message:'修改分值/空数后会生成新的试卷编号。如果纸卷已经印出，旧卷仍按原编号阅卷、原成绩留在原编号下；新卷保存后需要重新导出并同步批改包、重印带新二维码的卷子。',
+          buttons:[
+            {value:'update',label:'确认更新本卷',primary:true},
+            {value:'copy',label:'改用另存为新卷（保留旧卷）'},
+            {value:'cancel',label:'取消'}
+          ]
+        });
+        if(choice==='update')return this.saveGradeInPlace();
+        if(choice==='copy')return this.saveGradeAsCopy();
+        return;
+      }
+      if(dirty&&!changedId&&hasOld){
+        const choice=await this.askGradeDialog({
+          title:'已印旧卷保护',
+          message:'这份试卷已经有同步过的批改包或阅卷成绩，且本次修改不会改变试卷编号。如果纸卷已经印出，后续覆盖同步会改变旧卷阅卷标准——建议『另存为新卷』；只有尚未印卷时才选『确认更新本卷』。',
+          buttons:[
+            {value:'copy',label:'另存为新卷（推荐保护旧卷）',primary:true},
+            {value:'update',label:'确认更新本卷（尚未印卷）'},
+            {value:'cancel',label:'取消'}
+          ]
+        });
+        if(choice==='copy')return this.saveGradeAsCopy();
+        if(choice==='update')return this.saveGradeInPlace();
+        return;
+      }
+      return this.saveGradeInPlace();
+    },
+    async saveGradeInPlace(){
+      if(this.gradeSaveBusy)return false;
+      const g=this.gradeSnapshot;
+      if(!g){this.showGradeSnapshotError();return false}
+      if(g.target!==''&&g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return false}
+      const edition=this.gradeEdition;
+      if(!edition)return false;
+      this.gradeSaveBusy=true;
+      try{
+        const oldPaperId=await computePaperId(edition);
+        const newPaperId=await computePaperId({...edition,grading:g});
+        const prev={grading:edition.grading,updatedAt:edition.updatedAt,statsStale:edition.statsStale,date:edition.date,name:edition.name,id:edition.id};
+        edition.grading=JSON.parse(JSON.stringify(g));
+        edition.updatedAt=new Date().toLocaleString('zh-CN');
+        if(oldPaperId!==newPaperId&&Array.isArray(edition.stats)&&edition.stats.length)edition.statsStale=true;
+        const undo=()=>{
+          if(prev.grading===undefined)delete edition.grading;else edition.grading=prev.grading;
+          if(prev.updatedAt===undefined)delete edition.updatedAt;else edition.updatedAt=prev.updatedAt;
+          if(prev.statsStale===undefined)delete edition.statsStale;else edition.statsStale=prev.statsStale;
+          edition.date=prev.date;edition.name=prev.name;edition.id=prev.id;
+        };
+        try{this.save(undo)}catch(e){undo();this.gradeError=e.message;this.notify(e.message);return false}
+        const id=edition.id;
+        const notice=oldPaperId!==newPaperId
+          ? '评分细则已更新，试卷编号已变化；如需最新卷面或批改包，请重新导出并同步批改包、重印带新二维码的卷子。'
+          : '评分细则已更新；如需最新卷面或批改包，请重新导出。';
+        this.reviewNotice={id,text:notice};
+        this.clearGradeState();
+        this.lastReviewHash='#review/'+encodeURIComponent(id);
+        try{sessionStorage.setItem('biofolio-last-review-hash',this.lastReviewHash)}catch{}
+        location.hash='review/'+encodeURIComponent(id);
+        this.syncPage();
+        if(libraryServer&&typeof this.loadRemoteGradingStats==='function')void this.loadRemoteGradingStats(edition);
+        this.notify(notice);
+        return true;
+      }finally{this.gradeSaveBusy=false}
+    },
+    async requestSaveGradeAsCopy(){
+      if(this.gradeSaveBusy||!this.gradeEdition)return;
+      const g=this.gradeSnapshot;
+      if(!g){this.showGradeSnapshotError();return}
+      if(g.target!==''&&g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return}
+      return this.saveGradeAsCopy();
+    },
+    async saveGradeAsCopy(){
+      if(this.gradeSaveBusy)return false;
+      const g=this.gradeSnapshot;
+      if(!g){this.showGradeSnapshotError();return false}
+      if(g.target!==''&&g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return false}
+      const src=this.gradeEdition;
+      if(!src)return false;
+      this.gradeSaveBusy=true;
+      try{
+        const copy=JSON.parse(JSON.stringify(src));
+        copy.id=selectionUUID();
+        copy.name=this.gradingCopyName(src.name);
+        copy.date=new Date().toLocaleString('zh-CN');
+        copy.updatedAt=new Date().toLocaleString('zh-CN');
+        copy.grading=JSON.parse(JSON.stringify(g));
+        delete copy.stats;
+        delete copy.statsStale;
+        const undo=()=>{const idx=this.editions.indexOf(copy);if(idx>=0)this.editions.splice(idx,1)};
+        this.editions.unshift(copy);
+        try{this.save(undo)}catch(e){undo();this.gradeError=e.message;this.notify(e.message);return false}
+        const notice='已另存为新卷「'+copy.name+'」。原卷及其批改包、成绩保持不变；新卷未带入旧卷成绩，需重新导出并同步批改包。';
+        this.reviewNotice={id:copy.id,text:notice};
+        this.clearGradeState();
+        this.lastReviewHash='#review/'+encodeURIComponent(copy.id);
+        try{sessionStorage.setItem('biofolio-last-review-hash',this.lastReviewHash)}catch{}
+        location.hash='review/'+encodeURIComponent(copy.id);
+        this.syncPage();
+        this.notify('已另存为新卷「'+copy.name+'」，原卷及其批改包、成绩未受影响');
+        return true;
+      }finally{this.gradeSaveBusy=false}
+    },
     finishGrading(){
       const g=this.gradeSnapshot;
-      if(!g){this.gradeError='请核对分值，每道大题至少填写一个得分点。';return}
-      if(g.target!=='' && g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return}
-      if(this.gradeEdition){
-        const copy={...JSON.parse(JSON.stringify(this.gradeEdition)),id:selectionUUID(),name:this.gradeEdition.name+'（评分版）',date:new Date().toLocaleString('zh-CN'),grading:g};
-        this.overviewItem=copy;
-        this.confirmOverview();
-      }else{
-        this.draftMarks=g;
-        if(!this.saveEdition(this.gradeScope,g)){this.gradeError=this.msg;return}
-      }
-
+      if(!g){this.showGradeSnapshotError();return}
+      if(g.target!==''&&g.target!==g.total){this.gradeError='合计与目标总分不符，请调整分值或清空目标。';return}
+      if(this.gradeEdition){void this.requestSaveGradeInPlace();return}
+      this.draftMarks=g;
+      if(!this.saveEdition(this.gradeScope,g)){this.gradeError=this.msg;return}
     }
   }
 };

@@ -261,22 +261,56 @@ async function pictureKey(src){
   pictureKeyCache.set(src,hashed);
   return hashed;
 }
-async function uploadGradingPackToServer(editionId,pack){
+async function uploadGradingPackToServer(editionId,pack,opts={}){
   if(!libraryServer || !editionId || !pack)return null;
+  const confirm=opts?.confirmOverwrite===true;
+  const headers={'Content-Type':'application/json','X-Biology-Library':'1'};
+  if(confirm)headers['X-Confirm-Overwrite']='1';
   const r=await fetch('library/grading-pack',{
     method:'POST',
-    headers:{'Content-Type':'application/json','X-Biology-Library':'1'},
-    body:JSON.stringify({editionId,pack})
+    headers,
+    body:JSON.stringify({editionId,pack,...(confirm?{confirmOverwrite:true}:{})})
   });
-  if(!r.ok)throw Error((await r.text()).trim()||'批改包同步失败');
+  if(!r.ok){
+    const text=(await r.text()).trim();
+    if(r.status===409){
+      let data=null;
+      try{data=JSON.parse(text)}catch{}
+      const err=Error(data?.error||text||'该试卷编号已有批改包，不能直接覆盖');
+      err.status=409;err.code=data?.code||'pack_exists';err.data=data||{};
+      throw err;
+    }
+    throw Error(text||'批改包同步失败');
+  }
   return r.json();
 }
-async function syncGradingPackSilently(editionId,pack){
+async function fetchGradingPackStatusFromServer(paperId){
+  if(!libraryServer || !paperId)return null;
+  const r=await fetch('library/grading-pack/status?paper_id='+encodeURIComponent(paperId),{cache:'no-store'});
+  if(!r.ok)throw Error((await r.text()).trim()||'读取批改包状态失败');
+  return r.json();
+}
+async function syncGradingPackSilently(editionId,pack,opts={}){
   if(!libraryServer || !editionId || !pack)return null;
+  const report=err=>{try{opts?.onError?.(err);console.warn('grading pack silent sync failed:',err?.message||err)}catch{}};
   try{
     return await uploadGradingPackToServer(editionId,pack);
   }catch(err){
-    try{console.warn('grading pack silent sync failed:',err?.message||err)}catch{}
+    if(err?.status===409 && err?.code==='pack_exists'){
+      const ask=typeof opts?.confirmOverwrite==='function'
+        ? opts.confirmOverwrite
+        : (typeof window!=='undefined' ? window.__biofolioConfirmGradingPackOverwrite : null);
+      if(typeof ask!=='function')return {ok:false,conflict:true,cancelled:true};
+      const confirmed=await ask(err.data||{});
+      if(!confirmed)return {ok:false,conflict:true,cancelled:true};
+      try{
+        return await uploadGradingPackToServer(editionId,pack,{confirmOverwrite:true});
+      }catch(retryErr){
+        report(retryErr);
+        return {ok:false,error:retryErr};
+      }
+    }
+    report(err);
     return null;
   }
 }
