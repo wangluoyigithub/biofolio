@@ -59,9 +59,9 @@ func TestServeDocxToPdfValidationAndMockConvert(t *testing.T) {
 
 func TestMergeSeedIntoAppPage(t *testing.T) {
 	oldPriv := []byte(`<!doctype html><html><head><meta name="application-name" content="生物题册 v0.9.8"><script id="paper-data" type="application/json">{"questions":[{"id":"q1"}],"studentHash":"abc"}</script></head><body>old</body></html>`)
-	newApp := []byte(`<!doctype html><html><head><meta name="application-name" content="生物题册 v0.10.6"><script id="paper-data" type="application/json">{"questions":[]}</script></head><body>new-v0106</body></html>`)
+	newApp := []byte(`<!doctype html><html><head><meta name="application-name" content="生物题册 v0.10.7"><script id="paper-data" type="application/json">{"questions":[]}</script></head><body>new-v0107</body></html>`)
 	merged := mergeSeedIntoAppPage(oldPriv, newApp)
-	if !bytes.Contains(merged, []byte(`生物题册 v0.10.6`)) || !bytes.Contains(merged, []byte(`new-v0106`)) {
+	if !bytes.Contains(merged, []byte(`生物题册 v0.10.7`)) || !bytes.Contains(merged, []byte(`new-v0107`)) {
 		t.Fatalf("merged page did not preserve new app shell: %s", merged)
 	}
 	if !bytes.Contains(merged, []byte(`"studentHash":"abc"`)) {

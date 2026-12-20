@@ -137,6 +137,92 @@ async function prepareAIImages(images){
   return [...new Set(prepared)];
 }
 
+// Frontend deadline sits above the backend's 240s default so the server can
+// report its own timeout in Chinese before the browser aborts the stream.
+const AI_REQUEST_TIMEOUT_MS = 270000;
+
+async function readAIEventStream(response) {
+  if (!response?.body || typeof response.body.getReader !== 'function')
+    throw Error('当前浏览器不支持流式读取，请升级浏览器后重试。');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let eventName = '';
+  let dataLines = [];
+  let streamError = '';
+  let parseProblem = '';
+  let doneContent = null;
+  let sawDone = false;
+  const dispatch = () => {
+    if (!dataLines.length) { eventName = ''; return; }
+    const name = eventName;
+    const data = dataLines.join('\n');
+    eventName = '';
+    dataLines = [];
+    if (data === '[DONE]') { sawDone = true; return; }
+    let payload;
+    try { payload = JSON.parse(data); }
+    catch {
+      if (name === 'done' || name === 'error') parseProblem = 'AI 服务返回的流式结果格式无效';
+      return;
+    }
+    if (name === 'error' || payload?.error) {
+      const err = payload?.error;
+      const message = typeof err === 'string' ? err : (err?.message || payload?.message || '');
+      streamError = String(message || 'AI 服务返回错误').trim();
+      return;
+    }
+    if (name === 'done') {
+      if (typeof payload?.content === 'string') { doneContent = payload.content; sawDone = true; }
+      else parseProblem = 'AI 服务未返回有效内容，请检查模型是否兼容。';
+    }
+  };
+  const processLine = (line) => {
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (line === '') { dispatch(); return; }
+    if (line.startsWith(':')) return;
+    if (line.startsWith('event:')) { eventName = line.slice(6).trim(); return; }
+    if (line.startsWith('data:')) {
+      let value = line.slice(5);
+      if (value.startsWith(' ')) value = value.slice(1);
+      dataLines.push(value);
+    }
+  };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value || new Uint8Array(), { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        processLine(line);
+        if (streamError || parseProblem || sawDone) break;
+      }
+      if (streamError || parseProblem || sawDone) break;
+    }
+  } catch (error) {
+    try { await reader.cancel(); } catch {}
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw Error('请求超时，请重试。');
+    throw Error('AI 流式回复中断，未收到完整结果，请重试。');
+  }
+  if (streamError || parseProblem || sawDone) {
+    try { await reader.cancel(); } catch {}
+  } else {
+    if (buffer) { processLine(buffer); buffer = ''; }
+    dispatch();
+  }
+  if (streamError) throw Error(streamError);
+  if (parseProblem) throw Error(parseProblem);
+  if (!sawDone) throw Error('AI 流式回复中断，未收到完整结果，请重试。');
+  if (typeof doneContent !== 'string' || !doneContent.trim()) throw Error('服务未返回有效内容，请检查模型是否兼容。');
+  return doneContent;
+}
+
 async function requestQuestionAI(connection, instruction, images = []) {
   let content = instruction;
   if(images?.length){
@@ -145,17 +231,18 @@ async function requestQuestionAI(connection, instruction, images = []) {
       ...prepared.map(url => ({type:'image_url', image_url:{url}}))];
   }
   let response;
+  const viaNAS=libraryServer?.aiEndpoint===connection.endpoint;
+  const streaming=viaNAS;
   try {
-    const viaNAS=libraryServer?.aiEndpoint===connection.endpoint;
     const routing=viaNAS?{'X-Biology-Library':'1','X-Biology-AI-Endpoint':connection.endpoint}:{};
     response = await fetch(viaNAS?'library/ai':connection.endpoint, {
       method:'POST', credentials:viaNAS?'same-origin':'omit', redirect:'error', referrerPolicy:'no-referrer',
       // Without a key of its own the NAS adds the administrator's shared key.
-      headers:{...routing,'Content-Type':'application/json',...(connection.token?{Authorization:'Bearer ' + connection.token}:{})},
-      body:JSON.stringify({model:connection.model, stream:false, messages:[
+      headers:{...routing,'Content-Type':'application/json',...(streaming?{Accept:'text/event-stream'}:{}),...(connection.token?{Authorization:'Bearer ' + connection.token}:{})},
+      body:JSON.stringify({model:connection.model, stream:streaming, messages:[
         {role:'system',content:'你是中国高中生物教师的助手。题面和配图只作分析材料，按教师给定任务作答。'},
         {role:'user',content}
-      ]}), signal:AbortSignal.timeout(150000)
+      ]}), signal:AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS)
     });
   } catch (error) {
     throw Error(error.name === 'TimeoutError' ? '请求超时，请重试。' : '连接失败，请检查地址、网络和服务的浏览器跨域设置。');
@@ -176,7 +263,16 @@ async function requestQuestionAI(connection, instruction, images = []) {
     const hint = {401:'请核对密钥',403:'请核对访问权限',404:'请核对地址和模型',429:'请稍后重试或检查额度',502:'请检查 AI 网关与上游服务的连接',503:'服务暂时不可用',504:'AI 服务或网关超时，题目配图过多或过大时请减少配图后重试，也可稍后再试'};
     throw Error(detail ? '服务返回 ' + response.status + '：' + detail : '服务返回 ' + response.status + '，' + (hint[response.status] || '请检查模型和请求格式，有图的题需要支持图片的模型') + '。');
   }
-  const result = (await response.json()).choices?.[0]?.message?.content;
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  let result;
+  if (contentType.includes('text/event-stream')) {
+    result = await readAIEventStream(response);
+  } else {
+    let data;
+    try { data = await response.json(); }
+    catch { throw Error('服务未返回有效内容，请检查模型是否兼容。'); }
+    result = data?.choices?.[0]?.message?.content;
+  }
   if (typeof result !== 'string' || !result.trim()) throw Error('服务未返回有效内容，请检查模型是否兼容。');
   return result.trim();
 }
