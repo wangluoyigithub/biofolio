@@ -202,7 +202,7 @@ func TestMCPReleaseStatusResourceAndRubricTool(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch kind {
 		case "get_release_status":
-			_, _ = io.WriteString(w, `{"ok":true,"data":{"version":"v0.10.8","rollbackAvailable":true}}`)
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"version":"v0.10.9","rollbackAvailable":true}}`)
 		case "get_rubric":
 			if body["target"] != "q-a" {
 				t.Fatalf("unexpected rubric target: %v", body["target"])
@@ -218,7 +218,7 @@ func TestMCPReleaseStatusResourceAndRubricTool(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("release status resource failed: code=%d err=%v", code, err)
 	}
-	if !strings.Contains(mustJSON(res), "v0.10.8") {
+	if !strings.Contains(mustJSON(res), "v0.10.9") {
 		t.Fatalf("release status response missing version: %s", mustJSON(res))
 	}
 	res, code, err = b.call("tools/call", json.RawMessage(`{"name":"get_rubric","arguments":{"target":"q-a"}}`))
