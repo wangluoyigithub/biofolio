@@ -1996,15 +1996,18 @@ function buildGradingPack(edition, items, opts = {}) {
 
 // ---------- Continuous A4 Student Layout & Vector PDF Post-Stamping ----------
 
+// BIO-024: compact grading print vertical rhythm (keeps 12pt body, 14/22/15/15mm margins,
+// OMR geometry, footer QR, corner anchors and schema 2.1 unchanged) so 22-question exams fit
+// the regular 8-page tier instead of spilling onto a 3rd 8K sheet (>11 pages).
 const GRADING_A4_PRINT_CSS = `
 ${BIOFOLIO_FONT_FACE_CSS}
 @page { size: A4; margin: 0; }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: #fff; color: #111; }
-body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font: 12pt/1.28 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .grading-sheet { width: 210mm; height: 297mm; padding: 14mm 15mm 22mm 15mm; display: flex; flex-direction: column; overflow: hidden; page-break-after: always; break-after: page; position: relative; background: #fff; }
 .grading-sheet:last-child { page-break-after: auto; break-after: auto; }
-.hdr-school { flex: none; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 1.2mm; margin-bottom: 2mm; border-bottom: 0.5pt solid #999; text-align: center; }
+.hdr-school { flex: none; font-size: 9pt; color: #333; line-height: 1.32; padding-bottom: 0.6mm; margin-bottom: 1mm; border-bottom: 0.5pt solid #999; text-align: center; }
 .sheet-student-hdr { position: absolute; top: ${SHEET_STUDENT_HDR_TOP_MM}mm; left: 15mm; right: 15mm; height: ${SHEET_STUDENT_HDR_H_MM}mm; font-size: 9pt; color: #333; line-height: 1.05; padding-bottom: 0.3mm; border-bottom: 0.5pt solid #999; text-align: center; white-space: nowrap; z-index: 4; }
 .sheet-student-hdr .hdr-fill { display: inline-block; width: ${SHEET_STUDENT_HDR_FILL_MM}mm; border-bottom: 0.6pt solid #333; margin-right: 6mm; transform: translateY(-0.5mm); }
 .sheet-student-hdr .hdr-id-group { display: inline-flex; align-items: center; vertical-align: middle; }
@@ -2022,9 +2025,9 @@ body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .ftr-qr-wrap { position: relative; z-index: 1; display: inline-flex; align-items: flex-end; gap: 3mm; height: 15mm; background: #fff; }
 .ftr-qr-code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Courier New", monospace; font-size: 7pt; line-height: 1.2; color: #111; padding-bottom: 1mm; white-space: nowrap; }
 .ftr-qr-wrap svg { display: block; width: 15mm; height: 15mm; flex: none; shape-rendering: crispEdges; }
-.paper-head { text-align: center; margin-bottom: 3pt; padding-bottom: 2.5pt; border-bottom: 0.7pt solid #999; }
-.paper-head h1 { margin: 0 0 2pt; font-size: 14.5pt; font-weight: 700; line-height: 1.25; }
-.paper-meta { margin: 1pt 0 3pt; font-size: 9pt; color: #333; }
+.paper-head { text-align: center; margin-bottom: 1pt; padding-bottom: 1pt; border-bottom: 0.7pt solid #999; }
+.paper-head h1 { margin: 0 0 0.5pt; font-size: 14.5pt; font-weight: 700; line-height: 1.25; }
+.paper-meta { margin: 0.5pt 0 1.5pt; font-size: 9pt; color: #333; }
 .student-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3mm 5.5mm; margin: 3pt 0 0.5pt; font-size: 9.8pt; color: #111; }
 .student-bar.two-row { flex-direction: column; gap: 2mm; }
 .student-fields { display: inline-flex; align-items: baseline; gap: 5.5mm; }
@@ -2038,51 +2041,52 @@ body { font: 12pt/1.36 ${BIOFOLIO_SERIF_FONT_STACK}; -webkit-print-color-adjust:
 .omr-bk::after { bottom: 0; }
 .omr-bk-inner { display: inline-flex; align-items: center; justify-content: center; width: ${OMR_BRACKET_INNER_W_MM}mm; height: ${OMR_BRACKET_INNER_H_MM}mm; font-family: "Helvetica Neue", Arial, sans-serif; font-weight: 300; font-size: ${OMR_BRACKET_LETTER_PT}pt; line-height: 1; color: ${OMR_BRACKET_LETTER_COLOR}; user-select: none; }
 .omr-choice-mark { margin-right: 1.2mm; transform: translateY(-0.25mm); }
-.student-info-card { display: flex; align-items: stretch; width: 100%; border: 0.5pt solid #444; margin: 3pt 0 2pt; box-sizing: border-box; text-align: left; }
-.student-info-left { flex: 0 0 56mm; display: flex; flex-direction: column; justify-content: center; gap: 4.5mm; padding: 2mm 4mm; border-right: 0.5pt solid #444; font-size: 9.8pt; color: #111; box-sizing: border-box; }
+.student-info-card { display: flex; align-items: stretch; width: 100%; border: 0.5pt solid #444; margin: 1pt 0 1pt; box-sizing: border-box; text-align: left; }
+.student-info-left { flex: 0 0 56mm; display: flex; flex-direction: column; justify-content: center; gap: 3.2mm; padding: 1.2mm 4mm; border-right: 0.5pt solid #444; font-size: 9.8pt; color: #111; box-sizing: border-box; }
 .student-info-left .fill-line { width: 32mm; }
-.student-info-right { flex: 1; min-width: 0; padding: 1.2mm 3.5mm; box-sizing: border-box; }
-.student-id-tip { font-size: 8.2pt; color: #444; line-height: 1.2; margin-bottom: 0.8mm; }
+.student-info-right { flex: 1; min-width: 0; padding: 0.8mm 3.5mm; box-sizing: border-box; }
+.student-id-tip { font-size: 8.2pt; color: #444; line-height: 1.15; margin-bottom: 0.1mm; }
 .student-id-tip strong { font-weight: 700; color: #111; margin-right: 2mm; }
 .student-id-rows { display: flex; flex-direction: column; gap: 0; }
 .student-id-row { display: flex; align-items: center; height: ${OMR_ID_ROW_HEIGHT_MM}mm; }
 .student-id-row .id-box { width: ${OMR_ID_BOX_MM}mm; height: ${OMR_ID_BOX_MM}mm; border: 0.35mm solid #222; background: #fff; margin-right: 2.6mm; flex: none; box-sizing: border-box; }
 .student-id-row .id-bk-group { display: inline-flex; align-items: center; gap: 1.8mm; }
-.student-cont-card { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0.5pt solid #444; padding: 1.2mm 3.5mm; margin: 0 0 3pt; box-sizing: border-box; }
+.student-cont-card { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0.5pt solid #444; padding: 0.8mm 3.5mm; margin: 0 0 1pt; box-sizing: border-box; }
 .student-cont-meta { font-size: 8.4pt; color: #333; line-height: 1.35; max-width: 52mm; }
 .student-cont-meta strong { display: block; font-size: 9.2pt; color: #111; margin-bottom: 0.6mm; }
-.choice-mark-guide { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 1mm 3mm; font-size: 8.2pt; color: #222; background: #fafafa; border: 0.4pt solid #bbb; padding: 0.9mm 2.5mm; margin: 2pt 0 3pt; line-height: 1.2; }
+.choice-mark-guide { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0.6mm 3mm; font-size: 8.2pt; color: #222; background: #fafafa; border: 0.4pt solid #bbb; padding: 0.3mm 2.5mm; margin: 0.5pt 0 1pt; line-height: 1.15; }
 .choice-mark-examples { display: inline-flex; align-items: center; gap: 2.4mm; }
 .choice-mark-ex { display: inline-flex; align-items: center; gap: 0.8mm; font-size: 7.8pt; color: #444; }
-.section-head { margin: 4.5pt 0 2pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
-.q-item { margin: 0 0 3.2pt; }
-.q-item.q-part-head { margin-bottom: 1.2pt; }
-.q-item.q-part-cont { margin: 0 0 1.2pt; }
-.q-item.q-part-last { margin-bottom: 3.2pt; }
+.section-head { margin: 1.6pt 0 0.6pt; font-size: 12pt; font-weight: 700; font-family: ${BIOFOLIO_SERIF_FONT_STACK}; }
+.q-item { margin: 0 0 1pt; }
+.q-item.q-part-head { margin-bottom: 0.3pt; }
+.q-item.q-part-cont { margin: 0 0 0.3pt; }
+.q-item.q-part-last { margin-bottom: 1.2pt; }
 .q-body { display: block; }
 .q-no { font-weight: 600; float: left; margin-right: 2.5pt; }
-.doc p { margin: 0 0 1.4pt; white-space: pre-wrap; overflow-wrap: anywhere; }
+.doc p { margin: 0 0 0.2pt; white-space: pre-wrap; overflow-wrap: anywhere; }
 .doc p:first-child { display: inline; }
 .doc p:first-child::after { content: ""; display: block; }
 .q-part-cont .doc p:first-child { display: block; }
 .q-part-cont .doc p:first-child::after { display: none; }
-.doc p.fig-center-block { display: block !important; text-align: center; margin: 2.5pt 0; }
+.doc p.fig-center-block { display: block !important; text-align: center; margin: 0.5pt 0; }
 .doc p.fig-center-block::after { display: none !important; }
 .doc p.fig-center-block img { display: inline-block; margin: 0 auto; }
-.doc img { display: block; max-width: 180mm; max-height: 115mm; height: auto; margin: 2pt 0; object-fit: contain; }
-.doc table { border-collapse: collapse; margin: 2.5pt 0; max-width: 100%; }
+.doc img { display: block; max-width: 180mm; max-height: 115mm; height: auto; margin: 1pt 0; object-fit: contain; }
+.doc img.inline-img { display: inline; width: auto; height: auto; max-width: 80%; max-height: 10mm; vertical-align: middle; margin: 0 1pt; }
+.doc table { border-collapse: collapse; margin: 0.5pt 0; max-width: 100%; }
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) td,
 .doc table:not(.opt-table):not(.fig-wrap-table):not(.fig-pair-table) th { border: 0.6pt solid #444; padding: 1.8pt 5pt; font-size: 9.5pt; }
-.doc table.opt-table { width: 100%; table-layout: fixed; margin: 0.5pt 0 0.8pt; border: 0; }
-.doc table.opt-table td { border: 0; padding: 0.3pt 4pt 0.3pt 0; font-size: 12pt; line-height: 1.35; vertical-align: top; }
-.doc table.fig-wrap-table { width: 100%; table-layout: fixed; margin: 1pt 0 1.5pt; border: 0; }
+.doc table.opt-table { width: 100%; table-layout: fixed; margin: 0 0 0.2pt; border: 0; }
+.doc table.opt-table td { border: 0; padding: 0.1pt 4pt 0.1pt 0; font-size: 12pt; line-height: 1.16; vertical-align: top; }
+.doc table.fig-wrap-table { width: 100%; table-layout: fixed; margin: 0.2pt 0 0.4pt; border: 0; }
 .doc table.fig-wrap-table td { border: 0; padding: 0; vertical-align: top; }
 .doc table.fig-wrap-table td.fig-wrap-text { padding-right: 2.5mm; }
 .doc table.fig-wrap-table td.fig-wrap-text p { display: block !important; margin: 0 0 1.8pt; }
 .doc table.fig-wrap-table td.fig-wrap-text p::after { display: none !important; }
 .doc table.fig-wrap-table td.fig-wrap-media { text-align: right; vertical-align: middle; }
 .doc table.fig-wrap-table td.fig-wrap-media img { display: inline-block; margin: 0 0 0 auto; }
-.doc table.fig-pair-table { width: 100%; table-layout: fixed; margin: 2pt 0; border: 0; }
+.doc table.fig-pair-table { width: 100%; table-layout: fixed; margin: 0.5pt 0; border: 0; }
 .doc table.fig-pair-table td { width: 50%; border: 0; padding: 0 1.5mm; text-align: center; vertical-align: middle; }
 .doc table.fig-pair-table td img { display: inline-block; margin: 0 auto; }
 `;
@@ -2257,6 +2261,17 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
   const manualTier = Boolean(opts.manualTier);
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
+  // Inline figures/formulas inside a text paragraph stay text-sized instead of inflating the line
+  // to a full block image box (same rule as BIO-019 default print layout).
+  for (const img of tpl.content.querySelectorAll('img')) {
+    const p = typeof img.closest === 'function' ? img.closest('p') : null;
+    if (p && (p.textContent || '').trim()) {
+      img.classList.add('inline-img');
+      img.removeAttribute('style');
+      img.removeAttribute('width');
+      img.removeAttribute('height');
+    }
+  }
 
   const standaloneImgs = el => {
     if (!el || (el.tagName !== 'P' && el.tagName !== 'DIV')) return null;
@@ -2327,12 +2342,15 @@ function layoutQuestionFiguresHtml(html, opts = {}) {
       const manualExpanded = manualTier && (tier === 'subjective-lg' || (isChoice && tier === 'subjective'));
       const canWrapRight = !manualExpanded &&
         aspectHW <= GRADING_TALL_ASPECT_THRESHOLD &&
-        aspectWH <= 2.25 &&
-        (isChoice ? curW <= 104 : curW <= 104);
+        aspectWH <= 5.0 &&
+        (isChoice ? curW <= 115 : curW <= 104);
 
       if (canWrapRight) {
+        const afterPred = isChoice
+          ? (el => el && el.tagName === 'P' && !el.querySelector('table') && (el.textContent || '').trim() !== '')
+          : isTextPara;
         const afterParas = [];
-        for (let j = idx + 1; j < list.length && isTextPara(list[j]); j++) afterParas.push(list[j]);
+        for (let j = idx + 1; j < list.length && afterPred(list[j]); j++) afterParas.push(list[j]);
         const beforeOptParas = [];
         if (!afterParas.length && isChoice) {
           for (let j = idx - 1; j >= 1 && isTextPara(list[j]) && /^\s*[A-H]\s*[.．、]/.test(list[j].textContent); j--) {
